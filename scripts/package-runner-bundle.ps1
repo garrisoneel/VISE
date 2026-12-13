@@ -506,6 +506,9 @@ $preservedUserFiles = @(
     'plugins/vise-mnk.ini',
     'plugins/locales/'
 )
+$features = @(
+    'packages'
+)
 $bundledPluginsJson = if ($bundledPlugins.Count -gt 0) {
     '[' + (($bundledPlugins | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ']'
 } else {
@@ -517,6 +520,11 @@ $compatLibrariesJson = if ($compatLibraries.Count -gt 0) {
     '[]'
 }
 $preservedUserFilesJson = '[' + (($preservedUserFiles | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ']'
+$featuresJson = if ($features.Count -gt 0) {
+    '[' + (($features | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ']'
+} else {
+    '[]'
+}
 $bundleManifestText = @(
     '{'
     '  "schema": "vise.bundle_manifest.v1",'
@@ -524,6 +532,7 @@ $bundleManifestText = @(
     '  "platform": "windows-x64",'
     '  "target_build": "1.0.2.1",'
     '  "abi": "1.1",'
+    "  `"features`": $featuresJson,"
     '  "entry_proxy": "xinput1_4.dll",'
     '  "core_library": "vise_core.dll",'
     "  `"compat_libraries`": $compatLibrariesJson,"
