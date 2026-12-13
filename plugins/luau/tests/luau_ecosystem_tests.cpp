@@ -6493,15 +6493,14 @@ bool packages_tests()
         CHECK(!vise::luau::is_valid_package_id(".disabled"));
         CHECK(!vise::luau::is_valid_package_id("CON"));
 
-        // Omitted entry defaults to scripts/main.luau.
-        const auto default_entry = packages / "default_entry";
-        CHECK(write_text_file(default_entry / "vise.mod.json", R"({
-            "schema": "vise.mod.v1", "id": "default_entry"
+        // The shared contract requires an explicit entry.
+        const auto no_entry_field = packages / "no_entry_field";
+        CHECK(write_text_file(no_entry_field / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "no_entry_field"
         })"));
-        CHECK(write_text_file(default_entry / "scripts/main.luau", "return 1\n"));
-        auto defaults = vise::luau::load_package_manifest(default_entry, error);
-        CHECK(defaults.has_value() && defaults->entry == "scripts/main.luau");
-        CHECK(defaults->name == "default_entry" && defaults->version.empty());
+        CHECK(write_text_file(no_entry_field / "scripts/main.luau", "return 1\n"));
+        CHECK(!vise::luau::load_package_manifest(no_entry_field, error).has_value());
+        CHECK(error.find("entry") != std::string::npos);
 
         const auto mismatch = packages / "mismatch";
         CHECK(write_text_file(mismatch / "vise.mod.json", R"({
@@ -6509,7 +6508,7 @@ bool packages_tests()
         })"));
         CHECK(write_text_file(mismatch / "scripts/main.luau", "return 1\n"));
         CHECK(!vise::luau::load_package_manifest(mismatch, error).has_value());
-        CHECK(error.find("folder name") != std::string::npos);
+        CHECK(error.find("package folder") != std::string::npos);
 
         const auto bad_schema = packages / "bad_schema";
         CHECK(write_text_file(bad_schema / "vise.mod.json", R"({
@@ -6561,15 +6560,15 @@ bool packages_tests()
         std::vector<std::string> lines;
         const auto found = vise::luau::discover_packages(
             packages, [&lines](std::string_view line) { lines.emplace_back(line); });
-        CHECK(found.size() == 2u);
-        CHECK(found[0].id == "default_entry" && found[1].id == "good_pkg");
+        CHECK(found.size() == 1u);
+        CHECK(found[0].id == "good_pkg");
         CHECK(std::none_of(found.begin(), found.end(), [](const auto& package) {
             return package.id == "disabled_pkg" || package.id == "no_manifest";
         }));
         CHECK(!lines.empty());
         CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
-            return line.find("'mismatch' skipped: id must equal the package folder name") !=
-                   std::string::npos;
+            return line.find("'mismatch' skipped: id 'other_id' does not match package folder "
+                             "'mismatch'") != std::string::npos;
         }));
     }
 
