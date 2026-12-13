@@ -1,5 +1,7 @@
 #include "luau_config.hpp"
 
+#include <vise/mod_package.hpp>
+
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -333,7 +335,7 @@ bool is_plain_directory(const std::filesystem::path& path) noexcept
 {
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
-    return !ec && !std::filesystem::is_symlink(status) &&
+    return !ec && !vise::mod_package::is_link_or_reparse_point(path) &&
            std::filesystem::is_directory(status);
 }
 
@@ -374,7 +376,7 @@ std::optional<std::filesystem::path> resolve_module_in_lib(
 
         std::error_code ec;
         const auto lib_status = std::filesystem::symlink_status(lib_dir, ec);
-        if (ec || std::filesystem::is_symlink(lib_status) ||
+        if (ec || vise::mod_package::is_link_or_reparse_point(lib_dir) ||
             !std::filesystem::is_directory(lib_status)) {
             return std::nullopt;
         }
@@ -383,7 +385,7 @@ std::optional<std::filesystem::path> resolve_module_in_lib(
         for (std::size_t i = 0; i + 1u < segments.size(); ++i) {
             current /= segments[i];
             const auto dir_status = std::filesystem::symlink_status(current, ec);
-            if (ec || std::filesystem::is_symlink(dir_status) ||
+            if (ec || vise::mod_package::is_link_or_reparse_point(current) ||
                 !std::filesystem::is_directory(dir_status)) {
                 return std::nullopt;
             }
@@ -403,7 +405,7 @@ std::optional<std::filesystem::path> resolve_module_in_lib(
             return std::nullopt;
 
         const auto target_status = std::filesystem::symlink_status(target, ec);
-        if (ec || std::filesystem::is_symlink(target_status) ||
+        if (ec || vise::mod_package::is_link_or_reparse_point(target) ||
             !std::filesystem::is_regular_file(target_status)) {
             return std::nullopt;
         }

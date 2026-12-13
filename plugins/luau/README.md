@@ -151,10 +151,11 @@ Inside a package entry:
   `require("name")` still resolves the shared `scripts/lib`.
 - `vise.mod` is a read-only table `{ id, name, version, entry }`.
 - `vise.storage` is `<scripts_dir>/.data/<id>.json`, never the entry stem.
-- `"@/assets/icon.png"` resolves inside the package for `vise.gameui.picture_load`,
-  `vise.ui.draw_image`, `vise.ui.load_font` and `vise.audio.play*`. The plugin
-  passes the resolved absolute path and prefixes picture names with the package
-  id, so two packages may both ship `assets/icon.png`.
+- `"@/assets/icon.png"` resolves inside the package (`assets/` is required) for
+  `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font` and
+  `vise.audio.play*`. The plugin passes the resolved absolute path, prefixes a
+  default `picture_load` name with the package id, and passes an explicit name
+  through unchanged so `joaat(name)` matches the dictionary key.
 
 Hot reload watches the entry plus every `scripts/lib/**/*.luau` file with the
 same 250 ms two-snapshot and last-good rules as flat scripts. Any module edit
