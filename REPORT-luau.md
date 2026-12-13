@@ -26,19 +26,23 @@ existing reload behaviour keep working.
 - `plugins/luau/src/package_watch.{hpp,cpp}` discovers
   `<scripts_dir>/../packages/*/vise.mod.json` once, when
   `vise_luau_watch_directory` succeeds.
-- The local parser validates `schema == "vise.mod.v1"`, `id` (folder match,
-  `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, no reserved loader/device names), `entry`
-  (relative `.luau` inside the package, default `scripts/main.luau`, no escapes or
-  symlinks), optional `name`/`version`/`load_order`, and a 256-file / 32 MiB
-  package cap. Each invalid package produces one log line and is skipped.
+- The manifest is parsed and validated by the shared
+  `core/include/vise/mod_package.hpp` contract (`vise::mod_package`): required
+  `schema == "vise.mod.v1"`, `id` (folder match, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`,
+  no reserved loader/device names) and `entry` (relative `.luau` inside the
+  package, no escapes or symlinks), plus optional `name`/`version`/`plugins`/
+  `load_order`. The Luau adapter adds the 256-file / 32 MiB package cap. Each
+  invalid active package produces one log line and is skipped.
 - Packages sort by `(load_order, id)` and load after flat scripts.
 - `packages/.disabled`, dot directories, symlinked package directories, and
   folders without a manifest are skipped.
 
-**Merge note:** `core/include/vise/mod_package.hpp` does not exist on this branch.
-The parser is intentionally local to the Luau plugin; when the shared header lands,
-`load_package_manifest`/`discover_packages` should be replaced by it while keeping
-the `PackageInfo` shape and per-package cap checks.
+**Shared-parser note:** `vise::mod_package::scan_packages` owns discovery and
+manifest validation; `package_watch.cpp` only maps its `PackageEntry` values into
+`PackageInfo`, applies the Luau file/byte caps, and keeps the Luau asset resolver,
+reload logic and one-line error logging. The shared contract requires an explicit
+`entry` (the earlier Luau-local default was dropped) and raises the manifest cap
+from 32 KiB to 64 KiB; manifests that declare `plugins` are now validated too.
 
 ### Entry/module loading
 
@@ -97,8 +101,8 @@ the `PackageInfo` shape and per-package cap checks.
 
 ## Files changed
 
-- `plugins/luau/src/package_watch.hpp` (new): manifest model/parser, discovery,
-  asset resolver, package snapshot/watch.
+- `plugins/luau/src/package_watch.hpp` (new): `PackageInfo` model, shared-scan
+  adapters, asset resolver, package snapshot/watch.
 - `plugins/luau/src/package_watch.cpp` (new): implementation.
 - `plugins/luau/src/luau_config.hpp` / `.cpp`: shared `ModuleVersion(s)` aliases,
   `resolve_package_module_path`, `is_valid_package_id`, refactored module sandbox.
