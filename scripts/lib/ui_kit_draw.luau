@@ -736,7 +736,14 @@ function Draw.picture(path: string, name: string?): Picture?
         pictures[path] = false
         return nil
     end
-    local tex_name = name or ("ui_kit_" .. string.gsub(path, "[^%w]", "_"))
+    local tex_name = name or (function()
+        local prefix = "ui_kit_"
+        local mod = vise and (vise :: any).mod
+        if type(mod) == "table" and type(mod.id) == "string" and mod.id ~= "" then
+            prefix = mod.id .. "_ui_kit_"
+        end
+        return prefix .. string.gsub(path, "[^%w]", "_")
+    end)()
     local ok, key, why = pcall(g.picture_load, path, tex_name)
     if not ok or type(key) ~= "string" then
         log("picture " .. path .. " not loaded: " .. tostring(if ok then why else key))
