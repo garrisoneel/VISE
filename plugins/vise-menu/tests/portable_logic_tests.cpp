@@ -3608,6 +3608,6 @@ int main() {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (40/40 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (41/41 suites)\n");
     return EXIT_SUCCESS;
 }
