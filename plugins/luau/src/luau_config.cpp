@@ -451,20 +451,4 @@ std::optional<std::filesystem::path> resolve_package_module_path(
     }
 }
 
-bool is_valid_package_id(std::string_view id) noexcept
-{
-    if (id.empty() || id.size() > 64u)
-        return false;
-    if (!is_ascii_alpha(id.front()) && !is_ascii_digit(id.front()))
-        return false;
-    for (char ch : id) {
-        if (!(is_ascii_alpha(ch) || is_ascii_digit(ch) || ch == '_' || ch == '-' || ch == '.'))
-            return false;
-    }
-    const std::string lower = to_lower_copy(id);
-    if (lower == "lib" || lower == "examples" || lower == ".data" || lower == ".disabled")
-        return false;
-    return !is_windows_reserved_name(id);
-}
-
 } // namespace vise::luau

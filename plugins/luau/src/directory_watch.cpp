@@ -77,6 +77,10 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
         const auto& path = it->path();
         if (path.extension() != ".luau")
             continue;
+        const std::u8string filename = path.filename().u8string();
+        // A package owns this name: the flat copy neither loads nor takes a slot.
+        if (shadowed_.contains(flat_shadow_key(filename)))
+            continue;
 
         const auto status = it->symlink_status(error);
         if (error)
@@ -122,14 +126,14 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
         if (!read_ok)
             return std::nullopt;
         if (total_read > max_source_bytes_) {
-            snapshot.oversized.insert(path.filename().u8string());
+            snapshot.oversized.insert(filename);
             continue;
         }
         // Keep counting past the limit so the log can say how many scripts the folder has.
         if (++loadable > max_scripts_)
             continue;
 
-        sources.emplace(path.filename().u8string(), std::string(contents.data(), total_read));
+        sources.emplace(filename, std::string(contents.data(), total_read));
 #else
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open())
@@ -138,14 +142,14 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
         if (file.bad())
             return std::nullopt;
         if (!file.eof() || file.gcount() > static_cast<std::streamsize>(max_source_bytes_)) {
-            snapshot.oversized.insert(path.filename().u8string());
+            snapshot.oversized.insert(filename);
             continue;
         }
         // Keep counting past the limit so the log can say how many scripts the folder has.
         if (++loadable > max_scripts_)
             continue;
 
-        sources.emplace(path.filename().u8string(),
+        sources.emplace(filename,
                         std::string(contents.data(), static_cast<std::size_t>(file.gcount())));
 #endif
     }

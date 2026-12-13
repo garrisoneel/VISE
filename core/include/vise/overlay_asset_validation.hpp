@@ -17,6 +17,9 @@
 namespace vise::core {
 
 inline constexpr std::size_t kMaxAssetRelativePathBytes = 1024u;
+// Resolved package asset paths reach the bridge as absolute filesystem paths,
+// which are longer than the relative input by the length of the packages root.
+inline constexpr std::size_t kMaxAssetPathBytes = 4096u;
 inline constexpr uint64_t kMaxFontFileBytes = 32ull * 1024ull * 1024ull;
 inline constexpr uint32_t kMaxOverlayImageDim = 4096u;
 inline constexpr uint64_t kMaxOverlayImagePixels = 16ull * 1024ull * 1024ull;
@@ -177,13 +180,18 @@ inline bool resolve_contained_package_asset_path(
     std::string_view path,
     std::filesystem::path& out_target)
 {
-    if (path.empty() || path.size() > kMaxAssetRelativePathBytes || packages_root.empty())
+    if (path.empty() || packages_root.empty())
         return false;
 
     std::filesystem::path input;
     if (!utf8_to_path(path, input))
         return false;
     if (input.empty())
+        return false;
+    // A package-relative input is bounded like every other relative asset path;
+    // the absolute path the Luau adapter passes after expansion is bounded only
+    // by the filesystem path limit. Containment is checked below either way.
+    if (path.size() > (input.is_absolute() ? kMaxAssetPathBytes : kMaxAssetRelativePathBytes))
         return false;
 
     std::error_code ec;

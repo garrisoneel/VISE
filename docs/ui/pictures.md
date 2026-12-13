@@ -14,8 +14,10 @@ asset. In package scripts, `"@/assets/icon.png"` resolves to `<runner>/packages/
 (`$VISE_ROOT_DIR/packages/<id>/assets/icon.png` on Linux), and the Luau plugin passes that absolute
 path to the bridge. Core accepts only `<packages root>/<id>/assets/<file>`: the target must be a
 regular file, stay inside the packages root after canonicalization, and not escape through a symlink.
-The Luau plugin prefixes picture names with the package id (including explicit names), so two
-packages may both ship `assets/icon.png`.
+A default picture name is the package id plus the path below `assets/` without its extension
+(`assets/icon.png` -> `<id>/icon`, `assets/ui/icon.png` -> `<id>/ui/icon`), so two packages — or two
+subdirectories — may both ship `icon.png`. An explicit `name` is passed through unchanged as the
+dictionary key.
 
 **Implemented and byte-checked** (still not seen in a game run):
 

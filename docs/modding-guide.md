@@ -211,7 +211,7 @@ The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `c
 
 ### One-Folder Packages (`packages/<id>/`)
 
-A mod can also be one self-contained directory under `packages/`, beside the flat `scripts/` tree. The runtime discovers it only when the folder contains `vise.mod.json`; without the manifest the folder is ignored.
+A mod can also be one self-contained directory under `packages/`, beside the flat `scripts/` tree. The package root is the sibling of the configured scripts directory, so the default is `<runner>/packages/` and `scripts_dir=custom/scripts` uses `<runner>/custom/packages/`. The runtime discovers a folder only when it contains `vise.mod.json`; without the manifest the folder is ignored.
 
 ```text
 packages/vise_trailer/
@@ -244,13 +244,13 @@ Inside a package entry:
 - `require("@/core")` resolves `<package>/scripts/lib/core.luau`; bare `require("name")` still resolves the shared `scripts/lib`. A package-local module may not shadow a shared VISE library name; `@/` is the only package-local form.
 - `vise.mod` is a read-only `{ id, name, version, entry }` table, absent for flat scripts.
 - `vise.storage` writes `<scripts_dir>/.data/<id>.json`, never the entry stem. Keep old data by naming the folder after the old script stem.
-- `"@/assets/icon.png"` resolves inside the package (`assets/` is required) for `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font`, and `vise.audio.play*`. A `picture_load` default name is prefixed with the package id, so two packages may both ship `assets/icon.png`; an explicit name is used unchanged as the dictionary key.
+- `"@/assets/icon.png"` resolves inside the package (`assets/` is required) for `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font`, and `vise.audio.play*`. A `picture_load` default name is the package id plus the path below `assets/` (`assets/icon.png` -> `<id>/icon`, `assets/ui/icon.png` -> `<id>/ui/icon`), so two packages or subdirectories may both ship `icon.png`; an explicit name is used unchanged as the dictionary key.
 
 Reload and lifecycle: the entry plus all `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot and last-good rules as flat scripts; assets are never re-read by the poll. Discovery runs once per watch session, so adding, removing, or enabling a package folder takes a restart. One package consumes one `max_scripts` slot and is capped at 256 files / 32 MiB; a bad or over-cap package is skipped with one log line.
 
 Disable a package by renaming the folder to `packages/.disabled/<id>/`; do not move its files individually. The runtime loads the active copy and logs the disabled copy as shadowed if both exist.
 
-**Trust:** a package is executable content. Its declared `plugins` load as native code through the same boundary as any `plugins/*.asi`, and VISE has no signature or per-plugin prompt today. Install packages only from sources you trust, read `vise.mod.json -> plugins` first, and treat a non-empty list as a native install. See [`launcher-integration.md`](launcher-integration.md) for the launcher-side contract.
+**Trust:** a package is executable content. Its declared `plugins` load as native code through the same boundary as any `plugins/*.asi`, and VISE has no signature or per-plugin prompt today. The manifest controls direct loading only: on Linux, a declared plugin's missing dependencies are preloaded from the package `plugins/` folder, so treat every native file in the package as potentially loaded (an ELF dependency without a `DT_SONAME` or `$ORIGIN` search path may still fail to resolve). Install packages only from sources you trust, read `vise.mod.json -> plugins` first, and treat a non-empty list as a native install. See [`launcher-integration.md`](launcher-integration.md) for the launcher-side contract.
 
 ---
 

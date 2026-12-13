@@ -153,9 +153,10 @@ Inside a package entry:
 - `vise.storage` is `<scripts_dir>/.data/<id>.json`, never the entry stem.
 - `"@/assets/icon.png"` resolves inside the package (`assets/` is required) for
   `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font` and
-  `vise.audio.play*`. The plugin passes the resolved absolute path, prefixes a
-  default `picture_load` name with the package id, and passes an explicit name
-  through unchanged so `joaat(name)` matches the dictionary key.
+  `vise.audio.play*`. The plugin passes the resolved absolute path, builds a
+  default `picture_load` name from the package id plus the path below `assets/`
+  (`assets/ui/icon.png` -> `<id>/ui/icon`), and passes an explicit name through
+  unchanged so `joaat(name)` matches the dictionary key.
 
 Hot reload watches the entry plus every `scripts/lib/**/*.luau` file with the
 same 250 ms two-snapshot and last-good rules as flat scripts. Any module edit

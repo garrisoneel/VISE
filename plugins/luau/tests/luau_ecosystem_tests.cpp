@@ -1,4 +1,5 @@
 #include <vise/game_ui_runtime.hpp>
+#include <vise/mod_package.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/text_labels.hpp>
 #include <vise.hpp>
@@ -6488,13 +6489,16 @@ bool packages_tests()
         CHECK(!vise::luau::resolve_package_asset(*info, "icon.png").has_value());
         CHECK(!vise::luau::resolve_package_module_path(info->root, "../core").has_value());
         CHECK(!vise::luau::resolve_package_module_path(info->root, "missing").has_value());
-        CHECK(vise::luau::is_valid_package_id("A_1.2-3"));
-        CHECK(!vise::luau::is_valid_package_id(""));
-        CHECK(!vise::luau::is_valid_package_id("a b"));
-        CHECK(!vise::luau::is_valid_package_id("lib"));
-        CHECK(!vise::luau::is_valid_package_id(".data"));
-        CHECK(!vise::luau::is_valid_package_id(".disabled"));
-        CHECK(!vise::luau::is_valid_package_id("CON"));
+        CHECK(vise::mod_package::valid_package_id("A_1.2-3"));
+        CHECK(!vise::mod_package::valid_package_id(""));
+        CHECK(!vise::mod_package::valid_package_id("a b"));
+        CHECK(!vise::mod_package::valid_package_id("lib"));
+        CHECK(!vise::mod_package::valid_package_id(".data"));
+        CHECK(!vise::mod_package::valid_package_id(".disabled"));
+        CHECK(!vise::mod_package::valid_package_id("CON"));
+        // The manifest contract rejects these; a package folder must too.
+        CHECK(!vise::mod_package::valid_package_id("a..b"));
+        CHECK(!vise::mod_package::valid_package_id("a."));
 
         // The shared contract requires an explicit entry.
         const auto no_entry_field = packages / "no_entry_field";
@@ -6585,6 +6589,8 @@ bool packages_tests()
         std::string path;
         std::string name;
         std::vector<std::string> names;
+        std::vector<std::string> paths;
+        std::map<std::string, std::string> by_path;
     } picture;
     {
         TempDir root("packages-integration");
@@ -6623,11 +6629,15 @@ bool packages_tests()
         CHECK(write_text_file(packages / "asset_pkg" / "scripts/main.luau", R"(
             local key = vise.gameui.picture_load("@/assets/icon.png")
             assert(type(key) == "string", tostring(key))
-            assert(type(vise.gameui.picture_load("@/assets/icon.png", "my_icon")) == "string")
+            assert(type(vise.gameui.picture_load("@/assets/other.png", "my_icon")) == "string")
+            -- A subdirectory below assets/ is part of the default name.
+            assert(type(vise.gameui.picture_load("@/assets/sub/icon.png")) == "string")
             assert(vise.audio.play("@/assets/missing.wav") == false)
             assert(vise.audio.play_at("@/assets/missing.wav", 0, 0, 0) == nil)
             vise.ui.on_hud(function()
                 vise.ui.draw_image("@/assets/icon.png", 0, 0, 10, 10, 1, 1, 1, 1)
+                assert(vise.ui.draw_image("@/assets/missing.png", 0, 0, 1, 1, 1, 1, 1, 1) == false,
+                       "a missing package image reports false")
             end)
             local font = vise.ui.load_font("@/assets/font.ttf", 12)
             assert(font == 7, tostring(font))
@@ -6636,6 +6646,10 @@ bool packages_tests()
         )"));
         CHECK(write_text_file(packages / "asset_pkg" / "assets/icon.png",
                               "\x89PNG\r\n\x1a\n"));
+        CHECK(write_text_file(packages / "asset_pkg" / "assets/other.png",
+                              "\x89PNG\r\n\x1a\nother"));
+        CHECK(write_text_file(packages / "asset_pkg" / "assets/sub/icon.png",
+                              "\x89PNG\r\n\x1a\nsub"));
         CHECK(write_text_file(packages / "asset_pkg" / "assets/font.ttf", "fixture-font"));
 
         // A disabled copy is invisible.
@@ -6653,9 +6667,20 @@ bool packages_tests()
         gameui.picture_load = [](void* ctx, const char* path, const char* name,
                                  uint64_t* out_key) -> vise_status_t {
             auto& state = *static_cast<PictureCalls*>(ctx);
-            state.path = path ? path : "";
-            state.name = name ? name : "";
-            state.names.emplace_back(state.name);
+            const std::string canonical = path ? path : "";
+            const std::string picture_name = name ? name : "";
+            // Match the bridge: one canonical file owns exactly one name.
+            for (const auto& [existing_path, existing_name] : state.by_path) {
+                if (existing_path == canonical && existing_name != picture_name)
+                    return VISE_ERR_INVALID_ARG;
+                if (existing_path != canonical && existing_name == picture_name)
+                    return VISE_ERR_INVALID_ARG;
+            }
+            state.by_path.emplace(canonical, picture_name);
+            state.path = canonical;
+            state.name = picture_name;
+            state.names.emplace_back(picture_name);
+            state.paths.push_back(canonical);
             *out_key = 0x1234567890ABCDEFull;
             return VISE_OK;
         };
@@ -6721,11 +6746,20 @@ bool packages_tests()
             std::filesystem::weakly_canonical(packages / "asset_pkg" / "assets" / "icon.png");
         const auto expected_font =
             std::filesystem::weakly_canonical(packages / "asset_pkg" / "assets" / "font.ttf");
-        CHECK(std::filesystem::path(picture.path) == expected_icon);
-        CHECK(picture.names.size() == 2u);
-        // A default name is package-prefixed; an explicit name is the caller's key.
+        const auto expected_other =
+            std::filesystem::weakly_canonical(packages / "asset_pkg" / "assets" / "other.png");
+        const auto expected_sub =
+            std::filesystem::weakly_canonical(packages / "asset_pkg" / "assets" / "sub" / "icon.png");
+        CHECK(picture.names.size() == 3u);
+        // A default name is package-prefixed and keeps the assets/ subdirectory;
+        // an explicit name is the caller's key.
         CHECK(picture.names[0] == "asset_pkg/icon");
         CHECK(picture.names[1] == "my_icon");
+        CHECK(picture.names[2] == "asset_pkg/sub/icon");
+        CHECK(std::filesystem::path(picture.paths[0]) == expected_icon);
+        CHECK(std::filesystem::path(picture.paths[1]) == expected_other);
+        CHECK(std::filesystem::path(picture.paths[2]) == expected_sub);
+        CHECK(std::filesystem::path(picture.path) == expected_sub);
         CHECK(std::filesystem::path(calls.drawn) == expected_icon);
         CHECK(std::filesystem::path(calls.font) == expected_font);
 
@@ -6770,6 +6804,30 @@ bool packages_tests()
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
         CHECK(host.logs.reload_failures == 1u);
         CHECK(count_info("fixture loaded ") == 4u);
+
+        // A hot edit that grows the package past the shared caps is rejected:
+        // the last good version keeps running and one warning explains why.
+        const auto bulk = packages / "vise_fixture" / "bulk";
+        for (int i = 0; i < 300; ++i) {
+            CHECK(write_text_file(bulk / ("f" + std::to_string(i) + ".bin"), "x"));
+        }
+        CHECK(write_text_file(fixture_entry, entry_text + "\nvise.log(\"over cap\")\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(count_info("fixture loaded ") == 4u);
+        CHECK(!has_info("over cap"));
+        CHECK(has_warn("more than 256 files"));
+        CHECK(has_warn("last working version keeps running"));
+
+        // Back within the limits, the pending edit loads on the next snapshot.
+        std::error_code bulk_ec;
+        std::filesystem::remove_all(bulk, bulk_ec);
+        CHECK(!bulk_ec);
+        // The retry is throttled, so give the watcher a few polls to notice the
+        // package is back within the caps, then the usual two-snapshot reload.
+        for (int i = 0; i < 12; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(count_info("fixture loaded ") == 5u);
+        CHECK(has_info("over cap"));
         CHECK(host.logs.tick_failures == 0u);
         host.plugin.stop();
     }
@@ -6867,6 +6925,92 @@ bool packages_tests()
         host.plugin.stop();
     }
 
+    // 5. A shared module first required from on_tick is still watched: its edit
+    //    reloads the package even though load-time dependencies knew nothing of it.
+    {
+        TempDir root("packages-late-shared");
+        CHECK(!root.path.empty());
+        CHECK(write_text_file(root.path / "vise.ini", "[vise]\nmax_scripts = 4\n"));
+        const auto scripts = root.path / "scripts";
+        std::filesystem::create_directories(scripts);
+        CHECK(write_text_file(scripts / "lib/shared.luau", "return { n = 1 }\n"));
+        const auto package = root.path / "packages" / "late_pkg";
+        CHECK(write_text_file(package / "vise.mod.json",
+                              "{\"schema\":\"vise.mod.v1\",\"id\":\"late_pkg\","
+                              "\"entry\":\"scripts/main.luau\"}"));
+        CHECK(write_text_file(package / "scripts/main.luau", R"(
+            local known = false
+            vise.on_tick(function()
+                if not known then
+                    known = true
+                    assert(require("shared").n == 1)
+                    vise.log("late shared required")
+                end
+            end)
+            vise.log("late loaded")
+        )"));
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK); // the first tick performs the require
+        const auto info_count = [&host](std::string_view needle) {
+            return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
+                                 [needle](const std::string& line) {
+                                     return line.find(needle) != std::string::npos;
+                                 });
+        };
+        CHECK(info_count("late loaded") == 1u);
+        CHECK(info_count("late shared required") == 1u);
+        CHECK(write_text_file(scripts / "lib/shared.luau", "return { n = 1 } -- edited\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(info_count("late loaded") == 2u);
+        CHECK(info_count("late shared required") == 2u);
+        host.plugin.stop();
+    }
+
+    // 6. A rejected candidate does not occupy a slot, so an oversized last-good
+    //    package keeps running while the rejected entry cannot start.
+    {
+        TempDir root("packages-rejected-slots");
+        CHECK(!root.path.empty());
+        CHECK(write_text_file(root.path / "vise.ini",
+                              "[vise]\nmax_scripts = 2\nmax_source_bytes = 4096\n"));
+        const auto scripts = root.path / "scripts";
+        std::filesystem::create_directories(scripts);
+        const auto make = [&root](const char* id, const std::string& body) {
+            const auto package = root.path / "packages" / id;
+            const std::string manifest = std::string("{\"schema\":\"vise.mod.v1\",\"id\":\"") +
+                id + "\",\"entry\":\"scripts/main.luau\"}";
+            return write_text_file(package / "vise.mod.json", manifest) &&
+                   write_text_file(package / "scripts/main.luau", body);
+        };
+        CHECK(make("a_pkg", "vise.log('a loaded')\n"));
+        CHECK(make("c_bad", "error('c boom')\n"));
+        CHECK(make("z_pkg", "vise.log('z loaded')\n"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        const auto has_warn = [&host](std::string_view needle) {
+            return std::any_of(host.logs.warns.begin(), host.logs.warns.end(),
+                               [needle](const std::string& line) {
+                                   return line.find(needle) != std::string::npos;
+                               });
+        };
+        CHECK(host.logs.reload_failures == 1u);
+
+        // Grow only a_pkg past the entry limit: c_bad still cannot start, so the
+        // last good a_pkg must keep its slot.
+        CHECK(write_text_file(root.path / "packages" / "a_pkg" / "scripts/main.luau",
+                              "vise.log('a loaded')\n" + std::string(5000u, 'x')));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_warn("keeps running"));
+        CHECK(!has_warn("unloaded: a_pkg"));
+        host.plugin.stop();
+    }
+
     return true;
 }
 
@@ -6944,6 +7088,26 @@ bool directory_watch_unit_tests()
             std::error_code rm_ec;
             std::filesystem::remove(sym_dir, rm_ec);
         }
+    }
+
+    // 3b. Package-shadowed flat names are neither read nor counted, so they do
+    //     not fill a max_scripts slot.
+    {
+        TempDir dir("unit-dw-shadowed");
+        CHECK(!dir.path.empty());
+        CHECK(dir.write("dup.luau", "return 'flat dup'\n"));
+        CHECK(dir.write("solo.luau", "return 'solo'\n"));
+        vise::luau::DirectoryWatch watch(dir.path, 1u);
+        watch.set_shadowed_names({u8"dup.luau"});
+        CHECK(watch.poll(0.25) == nullptr);
+        const auto* snapshot = watch.poll(0.25);
+        CHECK(snapshot != nullptr);
+        if (snapshot) {
+            CHECK(snapshot->size() == 1u);
+            CHECK(snapshot->contains(u8"solo.luau"));
+            CHECK(!snapshot->contains(u8"dup.luau"));
+        }
+        CHECK(!watch.unavailable());
     }
 
     // 4. Storage trailing-slash bridge_dir_override, symlink rejection, and load() error handling.

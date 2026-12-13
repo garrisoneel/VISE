@@ -111,7 +111,11 @@ Launchers and installers choose the deploy shape from the installed bundle manif
 }
 ```
 
-When the field is present and contains `"packages"`, install the mod as `packages/<id>/`. When it is absent or lacks the entry, deploy flat instead: entry `scripts/<id>.luau`, modules `scripts/lib/<id>/**`, assets `scripts/<id>/assets/**`, native `plugins/<id>__<name>.asi`. Unknown `features` entries are ignored, and consumers that do not read the field keep working because it is additive. Old runtimes do not scan `packages/`, so a mistakenly deployed package is inert rather than a half-load.
+When the field is present and contains `"packages"`, install the mod as `packages/<id>/`. When it is absent or lacks the entry, deploy flat instead: entry `scripts/<id>.luau`, modules `scripts/lib/<id>/**`, assets `scripts/<id>/assets/**`, native `plugins/<id>__<name>.asi`.
+
+The flat fallback is only a relocation, so it is valid only when the bundle ships a flat-compatible variant. A package entry written for packages uses `require("@/core")`, `@/assets/...` paths and `vise.mod`; those do not work after a byte-for-byte copy to the flat layout. An old runtime rejects the `@/` prefix outright, and the current runtime rejects package imports from flat scripts. If the bundle has no flat variant, refuse the install and tell the user to update the VISE bundle (or use a package-capable launcher) instead of half-converting the files. A converted variant must replace package imports with shared `scripts/lib` names, rewrite asset paths to the flat layout, and drop `vise.mod` access.
+
+Unknown `features` entries are ignored, and consumers that do not read the field keep working because it is additive. Old runtimes do not scan `packages/`, so a mistakenly deployed package is inert rather than a half-load.
 
 ### `uninstall` — Remove What `install` Wrote
 

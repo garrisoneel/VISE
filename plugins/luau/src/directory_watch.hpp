@@ -12,6 +12,22 @@
 
 namespace vise::luau {
 
+// The key a flat `<id>.luau` and `packages/<id>/` share: case-folded on Windows
+// so a capitalization-only rename still counts as the same script.
+inline std::u8string flat_shadow_key(std::u8string_view name)
+{
+#ifdef _WIN32
+    std::u8string folded(name);
+    for (char8_t& ch : folded) {
+        if (ch >= u8'A' && ch <= u8'Z')
+            ch = static_cast<char8_t>(ch - u8'A' + u8'a');
+    }
+    return folded;
+#else
+    return std::u8string(name);
+#endif
+}
+
 class DirectoryWatch {
 public:
     using Sources = std::map<std::u8string, std::string>;
@@ -37,6 +53,9 @@ public:
     std::size_t scripts_found() const noexcept { return scripts_found_; }
     // Directory entries (of any kind) scanned before the folder counts as too_many_entries.
     std::size_t entry_limit() const noexcept;
+    // Flat names a package shadows: they are neither read nor counted against
+    // max_scripts, so a package copy never costs a second slot.
+    void set_shadowed_names(std::set<std::u8string> names) { shadowed_ = std::move(names); }
 
 private:
     struct Snapshot {
@@ -52,6 +71,7 @@ private:
     std::size_t max_scripts_ = default_max_scripts;
     std::size_t max_source_bytes_ = default_max_source_bytes;
     std::optional<Snapshot> observed_;
+    std::set<std::u8string> shadowed_;
     std::vector<char> read_buffer_;
     double until_poll_ = 0;
     bool pending_ = false;

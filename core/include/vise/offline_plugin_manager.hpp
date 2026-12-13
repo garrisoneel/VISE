@@ -136,6 +136,9 @@ private:
         bool protected_bridge = false;
         bool plain = false;
         bool vicehook = false;
+        // Loaded in place without a shadow copy (package natives): an explicit
+        // or automatic reload must never write `.vise-hot` into the package.
+        bool restart_only = false;
         std::vector<std::filesystem::path> dependency_dirs;
         std::unique_ptr<Generation> generation;
     };
@@ -178,6 +181,8 @@ private:
     const decltype(Options::vicehook_on_load) vicehook_on_load_;
     const decltype(Options::vicehook_before_unload) vicehook_before_unload_;
     std::filesystem::path watch_directory_;
+    // Flat filenames a package provides; the watcher must keep skipping them.
+    std::vector<ExcludedPlugin> watch_exclusions_;
     std::vector<std::filesystem::path> cleaned_directories_;
     std::vector<LoadedPlugin> plugins_;
     std::vector<std::unique_ptr<Generation>> retired_modules_;
