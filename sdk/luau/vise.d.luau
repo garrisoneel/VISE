@@ -7903,7 +7903,20 @@ type ViseStoryApi = {
     flow_status: () -> (ViseStoryFlowStatus?, number?, string?),
 }
 
+type ViseMod = {
+    -- Package id; equals the `packages/<id>/` folder name.
+    id: string,
+    -- Display name from the manifest (`id` when the manifest omits it).
+    name: string,
+    -- Free-form version string from the manifest (empty when omitted).
+    version: string,
+    -- Package-relative entry path, for example "scripts/main.luau".
+    entry: string,
+}
+
 type ViseApi = {
+    -- Read-only package identity; nil for flat scripts (absent outside packages).
+    mod: ViseMod?,
     -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.
     log: (message: string) -> (),
     -- Registers a coroutine tick handler during script initialization (up to 8 per script).
