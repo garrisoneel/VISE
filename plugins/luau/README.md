@@ -162,10 +162,10 @@ reloads the entry; assets are never read by the poll. Discovery runs once when
 `vise_luau_watch_directory` is called, so adding or removing a package folder
 needs a new watch session.
 
-Core-side picture and overlay lookups currently confine assets to
-`scripts_dir`; package files resolve and are passed as absolute paths, and the
-core merge that widens the asset root is still to come. Audio validation is
-entirely plugin-side and already accepts package paths.
+Core-side picture and overlay lookups accept the runner's `packages/<id>/assets`
+roots as well as `scripts_dir`; the plugin passes absolute package asset paths
+and package-prefixed picture names. Audio validation is entirely plugin-side and
+also accepts package paths.
 
 For custom script menus and always-on HUD overlays, an overlay-capable host can
 bind a size-tagged `vise_luau_ui_bridge_v1` function table via
