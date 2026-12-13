@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -26,7 +28,8 @@ class OfflineModule {
 public:
     explicit OfflineModule(const std::filesystem::path& file,
                            bool shadow = false,
-                           const std::filesystem::path& extra_dll_dir = {})
+                           const std::filesystem::path& extra_dll_dir = {},
+                           const std::vector<std::filesystem::path>& extra_search_dirs = {})
         : path_(file), shadow_(shadow)
     {
         if (path_.empty()) {
@@ -44,25 +47,34 @@ public:
         const auto source_dir = shadow ? load_path.parent_path().parent_path()
                                        : std::filesystem::path{};
         const auto cookie = shadow ? AddDllDirectory(source_dir.c_str()) : nullptr;
-        DLL_DIRECTORY_COOKIE extra_cookie = nullptr;
-        if (!extra_dll_dir.empty()) {
+        std::vector<DLL_DIRECTORY_COOKIE> search_cookies;
+        const auto add_search_dir = [&search_cookies](const std::filesystem::path& dir) {
+            if (dir.empty())
+                return;
             std::error_code ec;
-            auto abs_extra = std::filesystem::absolute(extra_dll_dir, ec);
-            if (!ec && !abs_extra.empty() && std::filesystem::is_directory(abs_extra, ec))
-                extra_cookie = AddDllDirectory(abs_extra.c_str());
-        }
+            auto abs_dir = std::filesystem::absolute(dir, ec);
+            if (ec || abs_dir.empty() || !std::filesystem::is_directory(abs_dir, ec))
+                return;
+            if (const auto search_cookie = AddDllDirectory(abs_dir.c_str()))
+                search_cookies.push_back(search_cookie);
+        };
+        add_search_dir(extra_dll_dir);
+        for (const auto& dir : extra_search_dirs)
+            add_search_dir(dir);
         DWORD prior_mode = 0;
         const BOOL restore_error_mode = SetThreadErrorMode(
             GetThreadErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &prior_mode);
         module_ = LoadLibraryExW(load_path.c_str(), nullptr,
                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                                  LOAD_LIBRARY_SEARCH_SYSTEM32 |
-                                 ((cookie || extra_cookie) ? LOAD_LIBRARY_SEARCH_USER_DIRS : 0));
+                                 ((cookie || !search_cookies.empty()) ?
+                                      LOAD_LIBRARY_SEARCH_USER_DIRS :
+                                      0));
         const DWORD code = module_ ? ERROR_SUCCESS : GetLastError();
         if (restore_error_mode)
             SetThreadErrorMode(prior_mode, nullptr);
-        if (extra_cookie)
-            RemoveDllDirectory(extra_cookie);
+        for (const auto search_cookie : search_cookies)
+            RemoveDllDirectory(search_cookie);
         if (cookie)
             RemoveDllDirectory(cookie);
         if (!module_) {
@@ -87,12 +99,73 @@ public:
         }
 #else
         (void)extra_dll_dir;
-        dlerror();
-        module_ = dlopen(load_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!module_) {
-            if (const char* message = dlerror())
-                error_message_ = message;
+        std::vector<std::filesystem::path> search_dirs;
+        const auto add_search_dir = [&search_dirs](const std::filesystem::path& dir) {
+            if (dir.empty())
+                return;
+            std::error_code ec;
+            auto abs_dir = std::filesystem::absolute(dir, ec);
+            if (ec || abs_dir.empty() || !std::filesystem::is_directory(abs_dir, ec))
+                return;
+            if (std::find(search_dirs.begin(), search_dirs.end(), abs_dir) == search_dirs.end())
+                search_dirs.push_back(std::move(abs_dir));
+        };
+        add_search_dir(extra_dll_dir);
+        for (const auto& dir : extra_search_dirs)
+            add_search_dir(dir);
+
+        // dlopen does not re-read LD_LIBRARY_PATH after startup, so a package
+        // dependency directory has to be placed in the global scope directly.
+        // Only libraries named by the loader's own error are preloaded, and
+        // only after a normal load failed.
+        const auto try_load = [&](std::string& error) -> void* {
+            dlerror();
+            void* handle = dlopen(load_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!handle) {
+                if (const char* message = dlerror())
+                    error = message;
+            }
+            return handle;
+        };
+
+        std::string error;
+        module_ = try_load(error);
+        for (int pass = 0; !module_ && pass < 8 && !search_dirs.empty(); ++pass) {
+            bool preloaded_any = false;
+            for (const auto& dir : search_dirs) {
+                std::error_code ec;
+                for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+                     it.increment(ec)) {
+                    const auto& candidate = it->path();
+                    if (std::filesystem::is_symlink(it->symlink_status(ec)))
+                        continue;
+                    const auto name = candidate.filename().u8string();
+                    if (name.find(u8".so") == std::u8string::npos)
+                        continue;
+                    const std::string filename(reinterpret_cast<const char*>(name.data()),
+                                               name.size());
+                    if (error.find(filename) == std::string::npos)
+                        continue;
+                    if (std::find(preloaded_paths_.begin(), preloaded_paths_.end(),
+                                  candidate) != preloaded_paths_.end()) {
+                        continue;
+                    }
+                    dlerror();
+                    if (void* handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+                        preloaded_.push_back(handle);
+                        preloaded_paths_.push_back(candidate);
+                        preloaded_any = true;
+                    } else {
+                        (void)dlerror();
+                    }
+                }
+            }
+            if (!preloaded_any)
+                break;
+            module_ = try_load(error);
         }
+        if (!module_)
+            error_message_ = error;
 #endif
     }
 
@@ -104,6 +177,10 @@ public:
 #else
         if (module_)
             dlclose(module_);
+        for (void* handle : preloaded_) {
+            if (handle)
+                dlclose(handle);
+        }
 #endif
         if (shadow_) {
             std::error_code ec;
@@ -188,6 +265,8 @@ private:
     HMODULE module_ = nullptr;
 #else
     void* module_ = nullptr;
+    std::vector<void*> preloaded_;
+    std::vector<std::filesystem::path> preloaded_paths_;
 #endif
     unsigned long error_code_ = 0;
     std::string error_message_;

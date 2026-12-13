@@ -1,6 +1,7 @@
 #pragma once
 
 #include <vise/compat/shvi_bridge.hpp>
+#include <vise/mod_package.hpp>
 #include <vise/offline_plugin.hpp>
 
 #include <chrono>
@@ -34,10 +35,26 @@ public:
             prepare_load = {};
     };
 
+    struct ExcludedPlugin {
+        std::string filename;
+        std::string reason;
+    };
+
     struct DirectoryLoadReport {
         std::size_t loaded = 0;
         std::vector<PluginLoadDiagnostic> failures;
         std::vector<std::string> plain;
+        // Flat plugins skipped because a package provides the same filename.
+        std::vector<ExcludedPlugin> excluded;
+    };
+
+    struct PackageLoadReport {
+        std::size_t loaded = 0;
+        std::vector<PluginLoadDiagnostic> failures;
+        std::vector<std::string> plain;
+        // Defensive rejections (a manifest-level bridge name is normally
+        // rejected before it reaches the manager).
+        std::vector<PluginLoadDiagnostic> rejected;
     };
 
     explicit PluginManager(Core& core);
@@ -47,8 +64,18 @@ public:
     PluginManager(const PluginManager&) = delete;
     PluginManager& operator=(const PluginManager&) = delete;
 
-    PluginLoadDiagnostic load_plugin(const std::filesystem::path& path);
-    DirectoryLoadReport load_directory(const std::filesystem::path& directory);
+    PluginLoadDiagnostic load_plugin(
+        const std::filesystem::path& path,
+        const std::vector<std::filesystem::path>& dependency_dirs = {});
+    DirectoryLoadReport load_directory(
+        const std::filesystem::path& directory,
+        const std::vector<ExcludedPlugin>& exclusions = {});
+    // Loads the native files declared by active packages, after the flat
+    // directory scan, ordered by (load_order, package id, relative path).
+    // `runner_root` and each package plugin directory are dependency-search
+    // roots for the module.
+    PackageLoadReport load_package_plugins(const mod_package::PackageScan& scan,
+                                           const std::filesystem::path& runner_root);
     PluginLoadDiagnostic reload_plugin(const std::filesystem::path& name_or_path);
     void reload_all_eligible();
     void poll(Clock::time_point now = Clock::now());
@@ -99,6 +126,7 @@ private:
         std::string display_name;
         bool protected_bridge = false;
         bool plain = false;
+        std::vector<std::filesystem::path> dependency_dirs;
         std::unique_ptr<Generation> generation;
     };
 
@@ -126,7 +154,8 @@ private:
                               const std::optional<FileStamp>& stamp);
     PluginLoadDiagnostic reload(LoadedPlugin& plugin, const std::optional<FileStamp>& stamp,
                                 bool automatic);
-    LoadedPlugin& add_plugin(const std::filesystem::path& path);
+    LoadedPlugin& add_plugin(const std::filesystem::path& path,
+                             std::vector<std::filesystem::path> dependency_dirs = {});
     std::filesystem::path shadow_directory(const std::filesystem::path& path);
 
     Core& core_;
@@ -143,5 +172,7 @@ private:
 };
 
 using DirectoryLoadReport = PluginManager::DirectoryLoadReport;
+using PackageLoadReport = PluginManager::PackageLoadReport;
+using ExcludedPlugin = PluginManager::ExcludedPlugin;
 
 } // namespace vise::offline
