@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Package contract hardening (`core/include/vise/mod_package.hpp`, `PluginManager`):** a missing declared package plugin no longer invalidates the package (native loading skips it with one warning); a symlinked/junction `packages` root is rejected in core and the Linux preload with one log line; package natives load in place and never create `.vise-hot` inside `packages/<id>/`; the 256-file/32-MiB cap moved into the shared scanner so core and Luau agree; package ids now reject trailing `.` and `..` (the `vise.storage` stem rules); duplicate declared plugin filenames across packages are skipped with the loser logged; manifests with a UTF-8 BOM parse; and `packages/<id>/` with a trailing separator no longer fails with `id_mismatch`.
+- **Package picture names:** an explicit `picture_load` name from a package entry is passed through unchanged, so `joaat(name)` still matches the texture dictionary; only a generated default name is prefixed with the package id.
+- **Package audio paths:** `vise.audio.play`/`play_at` return false/nil for an unresolved `@/` asset instead of dereferencing an empty path.
+- **Package limits and paths:** flat scripts and packages share `max_scripts` (including the oversized-retention path), flat-vs-package shadowing folds case on Windows, package module parents reject reparse points on Windows, and `@/` assets must stay under `assets/`.
 
 ---
 

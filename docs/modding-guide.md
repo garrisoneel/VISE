@@ -237,7 +237,7 @@ Inside a package entry:
 - `require("@/core")` resolves `<package>/scripts/lib/core.luau`; bare `require("name")` still resolves the shared `scripts/lib`. A package-local module may not shadow a shared VISE library name; `@/` is the only package-local form.
 - `vise.mod` is a read-only `{ id, name, version, entry }` table, absent for flat scripts.
 - `vise.storage` writes `<scripts_dir>/.data/<id>.json`, never the entry stem. Keep old data by naming the folder after the old script stem.
-- `"@/assets/icon.png"` resolves inside the package for `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font`, and `vise.audio.play*`. Picture names are prefixed with the package id, so two packages may both ship `assets/icon.png`.
+- `"@/assets/icon.png"` resolves inside the package (`assets/` is required) for `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font`, and `vise.audio.play*`. A `picture_load` default name is prefixed with the package id, so two packages may both ship `assets/icon.png`; an explicit name is used unchanged as the dictionary key.
 
 Reload and lifecycle: the entry plus all `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot and last-good rules as flat scripts; assets are never re-read by the poll. Discovery runs once per watch session, so adding, removing, or enabling a package folder takes a restart. One package consumes one `max_scripts` slot and is capped at 256 files / 32 MiB; a bad or over-cap package is skipped with one log line.
 

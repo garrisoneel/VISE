@@ -6326,6 +6326,9 @@ bool packages_tests()
         CHECK(!vise::luau::resolve_package_asset(*info, "/etc/passwd").has_value());
         CHECK(!vise::luau::resolve_package_asset(*info, "assets/missing.png").has_value());
         CHECK(!vise::luau::resolve_package_asset(*info, "").has_value());
+        // Only `assets/` inside the package is an asset root.
+        CHECK(!vise::luau::resolve_package_asset(*info, "scripts/main.luau").has_value());
+        CHECK(!vise::luau::resolve_package_asset(*info, "icon.png").has_value());
         CHECK(!vise::luau::resolve_package_module_path(info->root, "../core").has_value());
         CHECK(!vise::luau::resolve_package_module_path(info->root, "missing").has_value());
         CHECK(vise::luau::is_valid_package_id("A_1.2-3"));
@@ -6464,6 +6467,8 @@ bool packages_tests()
             local key = vise.gameui.picture_load("@/assets/icon.png")
             assert(type(key) == "string", tostring(key))
             assert(type(vise.gameui.picture_load("@/assets/icon.png", "my_icon")) == "string")
+            assert(vise.audio.play("@/assets/missing.wav") == false)
+            assert(vise.audio.play_at("@/assets/missing.wav", 0, 0, 0) == nil)
             vise.ui.on_hud(function()
                 vise.ui.draw_image("@/assets/icon.png", 0, 0, 10, 10, 1, 1, 1, 1)
             end)
@@ -6561,8 +6566,9 @@ bool packages_tests()
             std::filesystem::weakly_canonical(packages / "asset_pkg" / "assets" / "font.ttf");
         CHECK(std::filesystem::path(picture.path) == expected_icon);
         CHECK(picture.names.size() == 2u);
+        // A default name is package-prefixed; an explicit name is the caller's key.
         CHECK(picture.names[0] == "asset_pkg/icon");
-        CHECK(picture.names[1] == "asset_pkg/my_icon");
+        CHECK(picture.names[1] == "my_icon");
         CHECK(std::filesystem::path(calls.drawn) == expected_icon);
         CHECK(std::filesystem::path(calls.font) == expected_font);
 
@@ -6642,6 +6648,65 @@ bool packages_tests()
                           [](const std::string& line) {
                               return line.find("max_scripts") != std::string::npos;
                           }));
+        host.plugin.stop();
+    }
+
+    // 4. Flat scripts and packages draw from the same max_scripts slots, and an
+    //    oversized flat script does not keep a slot past that shared total.
+    {
+        TempDir root("packages-flat-slots");
+        CHECK(!root.path.empty());
+        CHECK(write_text_file(root.path / "vise.ini",
+                              "[vise]\nmax_scripts = 2\nmax_source_bytes = 4096\n"));
+        const auto scripts = root.path / "scripts";
+        std::filesystem::create_directories(scripts);
+        const std::string manifest =
+            "{\"schema\":\"vise.mod.v1\",\"id\":\"slot_pkg\",\"entry\":\"scripts/main.luau\"}";
+        CHECK(write_text_file(root.path / "packages" / "slot_pkg" / "vise.mod.json", manifest));
+        CHECK(write_text_file(root.path / "packages" / "slot_pkg" / "scripts/main.luau",
+                              "vise.log('slot_pkg loaded')\n"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        const auto info_count = [&host](std::string_view needle) {
+            return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
+                                 [needle](const std::string& line) {
+                                     return line.find(needle) != std::string::npos;
+                                 });
+        };
+        CHECK(info_count("slot_pkg loaded") == 1u);
+
+        // One slot is left for flat scripts.
+        CHECK(write_text_file(scripts / "first.luau", "vise.log('first flat loaded')\n"));
+        CHECK(write_text_file(scripts / "second.luau", "vise.log('second flat loaded')\n"));
+        for (int i = 0; i < 3; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(info_count("first flat loaded") == 1u);
+        CHECK(info_count("second flat loaded") == 0u);
+        CHECK(std::any_of(host.logs.warns.begin(), host.logs.warns.end(),
+                          [](const std::string& line) {
+                              return line.find("'second.luau' not loaded: max_scripts") !=
+                                     std::string::npos;
+                          }));
+
+        // first.luau goes over the source limit while third.luau appears: the package
+        // keeps its slot and third.luau takes first's, because keeping first would mean 3.
+        CHECK(std::filesystem::remove(scripts / "second.luau"));
+        CHECK(write_text_file(scripts / "first.luau",
+                              "vise.log('first flat loaded')\n" + std::string(5000u, 'x')));
+        CHECK(write_text_file(scripts / "third.luau", "vise.log('third flat loaded')\n"));
+        for (int i = 0; i < 3; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(info_count("slot_pkg loaded") == 1u);
+        CHECK(info_count("third flat loaded") == 1u);
+        CHECK(info_count("first flat loaded") == 1u);
+        CHECK(std::any_of(host.logs.warns.begin(), host.logs.warns.end(),
+                          [](const std::string& line) {
+                              return line.find("unloaded: first.luau") != std::string::npos;
+                          }));
+
         host.plugin.stop();
     }
 
