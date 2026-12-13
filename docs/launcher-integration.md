@@ -189,7 +189,7 @@ The manifest is JSON (`schema` always `"vise.mod.v1"`):
 | `entry` | yes | Relative regular `.luau` file inside the package, `/` separators, no escapes or symlinks. |
 | `name` | no | Display name; defaults to `id`. |
 | `version` | no | Free-form version string. |
-| `plugins` | no | Relative `.asi`/`.so` files inside the package. Only listed files load; bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, `lib*.so`) are rejected. |
+| `plugins` | no | Relative `.asi`/`.so` files inside the package. Only listed files load; bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, and their `lib`-prefixed `.so` equivalents) are rejected. |
 | `load_order` | no | Integer ordering among packages only (default `0`). |
 
 Runtime rules a launcher can rely on:
