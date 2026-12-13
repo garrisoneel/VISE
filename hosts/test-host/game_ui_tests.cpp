@@ -2133,7 +2133,7 @@ bool test_text_key_lifecycle()
     // Core restart drops holds without clearing or reusing label slots.
     uint32_t hud_verified = 0u;
     uint32_t hud_missing = 0u;
-    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, nullptr, &fake_thread_ready,
+    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, {}, nullptr, &fake_thread_ready,
                         &fake_script_ready, nullptr, nullptr, hud_verified, hud_missing));
     configure_runtime(runtime, nullptr);
     runtime.page_symbols_ok = true;
@@ -4878,6 +4878,64 @@ bool test_picture_empty_scripts_dir_rejected()
     return true;
 }
 
+bool test_picture_package_asset_root()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+
+    const auto to_utf8 = [](const std::filesystem::path& path) {
+        const auto text = path.u8string();
+        return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+    };
+    const auto base = std::filesystem::temp_directory_path() /
+                      "vise-game-ui-package-assets-test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base / "packages" / "vise_trailer" / "assets", ec);
+    std::filesystem::create_directories(base / "packages" / "vise_trailer" / "scripts", ec);
+
+    const auto write_file = [](const std::filesystem::path& path, std::string_view bytes) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        return static_cast<bool>(out);
+    };
+    CHECK(write_file(base / "packages" / "vise_trailer" / "assets" / "icon.png", "png"));
+    CHECK(write_file(base / "packages" / "vise_trailer" / "scripts" / "main.luau", "--"));
+    CHECK(write_file(base / "outside.png", "png"));
+
+    runtime.scripts_dir.clear();
+    runtime.packages_dir = to_utf8(base / "packages");
+
+    uint64_t key = 1u;
+    const auto icon = base / "packages" / "vise_trailer" / "assets" / "icon.png";
+    CHECK(api->picture_load(api->ctx, to_utf8(icon).c_str(), "pkg_icon", &key) ==
+          VISE_ERR_NOT_SUPPORTED);
+    CHECK(key == 0u);
+    CHECK(api->picture_load(api->ctx, "vise_trailer/assets/icon.png", "pkg_icon", &key) ==
+          VISE_ERR_NOT_SUPPORTED);
+
+    // Only <id>/assets/... is a package asset root.
+    const auto script = base / "packages" / "vise_trailer" / "scripts" / "main.luau";
+    CHECK(api->picture_load(api->ctx, to_utf8(script).c_str(), "pkg_script", &key) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->picture_load(api->ctx, to_utf8(base / "outside.png").c_str(), "outside", &key) ==
+          VISE_ERR_INVALID_ARG);
+
+    // Flat behavior stays: an absolute path inside scripts_dir is accepted.
+    const auto flat = base / "flat";
+    std::filesystem::create_directories(flat, ec);
+    CHECK(write_file(flat / "flat.png", "png"));
+    runtime.scripts_dir = to_utf8(flat);
+    runtime.packages_dir.clear();
+    CHECK(api->picture_load(api->ctx, to_utf8(flat / "flat.png").c_str(), "flat_abs", &key) ==
+          VISE_ERR_NOT_SUPPORTED);
+
+    std::filesystem::remove_all(base, ec);
+    return true;
+}
+
 bool test_phone_screen_rect_and_open_state()
 {
     reset_fake();
@@ -4963,8 +5021,9 @@ bool test_teardown_clears_active_runtime_and_null_image_base()
     GameUiRuntime runtime{};
     uint32_t verified = 99u;
     uint32_t missing = 0u;
-    CHECK(!init_game_ui(runtime, 0u, 0x10000000u, "1.0.2.1", "", nullptr, &fake_thread_ready,
-                        &fake_script_ready, &fake_log, nullptr, verified, missing));
+    CHECK(!init_game_ui(runtime, 0u, 0x10000000u, "1.0.2.1", "", "", nullptr,
+                        &fake_thread_ready, &fake_script_ready, &fake_log, nullptr, verified,
+                        missing));
     CHECK(verified == 0u);
     CHECK(missing > 0u);
     return true;
@@ -7234,6 +7293,7 @@ int main()
         !test_page_body_control_chars_and_newlines() ||
         !test_radio_hardening_null_storage_rollback_and_disabled() ||
         !test_picture_empty_scripts_dir_rejected() ||
+        !test_picture_package_asset_root() ||
         !test_phone_screen_rect_and_open_state() ||
         !test_teardown_clears_active_runtime_and_null_image_base() ||
         !test_pause_plugin_callbacks() ||

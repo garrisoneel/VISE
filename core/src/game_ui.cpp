@@ -2,6 +2,7 @@
 
 #include <vise/fault_guard.hpp>
 #include <vise/map_shapes.hpp>
+#include <vise/overlay_asset_validation.hpp>
 #include <vise/save_blob.hpp>
 
 #include <algorithm>
@@ -1044,14 +1045,15 @@ bool read_path_text(const char* source, std::string& out) noexcept
 }
 
 // A picture path must be a regular PNG/JPEG/BMP/GIF file inside the scripts
-// folder, 1 byte..8 MiB. Symlinks are resolved before the prefix check, so a
-// link pointing outside is refused.
+// folder or inside `<packages_dir>/<package id>/assets/`, 1 byte..8 MiB.
+// Symlinks are resolved before the containment check, so a link pointing
+// outside either root is refused.
 bool valid_picture_path(
     const GameUiRuntime& runtime,
     const char* path,
     std::string& canonical_out) noexcept
 {
-    if (runtime.scripts_dir.empty())
+    if (runtime.scripts_dir.empty() && runtime.packages_dir.empty())
         return false;
     std::string text;
     if (!read_path_text(path, text) || text.empty())
@@ -1072,23 +1074,45 @@ bool valid_picture_path(
             return std::filesystem::path(
                 std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
         };
-        const std::filesystem::path base = std::filesystem::weakly_canonical(
-            to_path(runtime.scripts_dir));
-        std::filesystem::path candidate = to_path(text);
-        if (candidate.is_relative())
-            candidate = base / candidate;
-        candidate = std::filesystem::weakly_canonical(candidate);
+        std::filesystem::path candidate;
+        bool accepted = false;
+
+        // Flat behavior first: relative or scripts-root-absolute paths,
+        // resolved and contained exactly as before packages existed.
+        if (!runtime.scripts_dir.empty()) {
+            const std::filesystem::path base =
+                std::filesystem::weakly_canonical(to_path(runtime.scripts_dir));
+            std::filesystem::path script_candidate = to_path(text);
+            if (script_candidate.is_relative())
+                script_candidate = base / script_candidate;
+            script_candidate = std::filesystem::weakly_canonical(script_candidate);
+
+            std::error_code ec;
+            const auto rel = std::filesystem::relative(script_candidate, base, ec);
+            if (!ec && !rel.empty()) {
+                bool escaped = false;
+                for (const auto& part : rel) {
+                    if (part == "..") {
+                        escaped = true;
+                        break;
+                    }
+                }
+                if (!escaped && std::filesystem::is_regular_file(script_candidate, ec) &&
+                    !ec) {
+                    candidate = std::move(script_candidate);
+                    accepted = true;
+                }
+            }
+        }
+        // Package assets: absolute `@/assets/...` paths resolve here.
+        if (!accepted && !runtime.packages_dir.empty()) {
+            accepted = resolve_contained_package_asset_path(
+                to_path(runtime.packages_dir), text, candidate);
+        }
+        if (!accepted || candidate.empty())
+            return false;
 
         std::error_code ec;
-        const auto rel = std::filesystem::relative(candidate, base, ec);
-        if (ec || rel.empty())
-            return false;
-        for (const auto& part : rel) {
-            if (part == "..")
-                return false;
-        }
-        if (!std::filesystem::is_regular_file(candidate, ec) || ec)
-            return false;
         const auto size = std::filesystem::file_size(candidate, ec);
         if (ec || size == 0u || size > 8u * 1024u * 1024u)
             return false;
@@ -16167,6 +16191,7 @@ bool init_game_ui(
     uint32_t image_size,
     std::string_view build,
     std::string_view scripts_dir,
+    std::string_view packages_dir,
     NativeRegistry* natives,
     bool (*thread_ready)() noexcept,
     bool (*script_ready)() noexcept,
@@ -16230,6 +16255,7 @@ bool init_game_ui(
     runtime.game = {};
     runtime.natives = natives;
     runtime.scripts_dir.assign(scripts_dir.begin(), scripts_dir.end());
+    runtime.packages_dir.assign(packages_dir.begin(), packages_dir.end());
     runtime.image_base = image_base;
 #if defined(_MSC_VER) && defined(_M_X64)
     g_phone_image_base.store(image_base, std::memory_order_release);

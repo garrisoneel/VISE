@@ -1282,8 +1282,13 @@ Dx12ImGuiOverlay::Config Dx12ImGuiOverlay::config() const noexcept
 
 void Dx12ImGuiOverlay::set_asset_root(const std::filesystem::path& root)
 {
+    set_asset_roots({root});
+}
+
+void Dx12ImGuiOverlay::set_asset_roots(const std::vector<std::filesystem::path>& roots)
+{
     std::lock_guard<std::mutex> lock(config_mutex_);
-    asset_root_ = root;
+    asset_roots_ = roots;
 }
 
 HRESULT Dx12ImGuiOverlay::install_auto_hook(const Config& config) noexcept
@@ -1562,14 +1567,14 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
     if (!are_finite_floats({x, y, w, h, r, g, b, a}))
         return false;
 
-    std::filesystem::path asset_root_copy;
+    std::vector<std::filesystem::path> asset_roots_copy;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
-        asset_root_copy = asset_root_;
+        asset_roots_copy = asset_roots_;
     }
 
     std::filesystem::path target;
-    if (!resolve_contained_asset_path(asset_root_copy, relative_path, target))
+    if (!resolve_overlay_asset_path(asset_roots_copy, relative_path, target))
         return false;
     return draw_image_resolved(target, x, y, w, h, r, g, b, a);
 #endif
@@ -1617,13 +1622,13 @@ uint32_t Dx12ImGuiOverlay::load_font(const std::string& relative_path, float siz
     if (density > 4.0f)
         density = 4.0f;
 
-    std::filesystem::path asset_root_copy;
+    std::vector<std::filesystem::path> asset_roots_copy;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
-        asset_root_copy = asset_root_;
+        asset_roots_copy = asset_roots_;
     }
     std::filesystem::path target;
-    if (!resolve_contained_asset_path(asset_root_copy, relative_path, target) ||
+    if (!resolve_overlay_asset_path(asset_roots_copy, relative_path, target) ||
         !has_allowed_extension(target, {".ttf", ".otf"}))
         return 0u;
     std::error_code ec;
