@@ -152,7 +152,7 @@ VISE attaches on Windows through the runner directory's `xinput1_4.dll` proxy. A
 
 ### Package Root (`packages/<id>/`)
 
-`packages/` is the **user mod root**, not an installer-managed runtime path. The runtime only reads it: `vise_core.dll` / `libvise_core.so` and `vise-luau.asi` create nothing there and never write inside a package. A launcher, the user, or the mod manager owns every byte under `packages/`, and VISE upgrades must leave it intact. The root is fixed at `<runner-bin-dir>/packages/` on Windows and `$VISE_ROOT_DIR/packages/` on Linux; it has no `vise.ini` key.
+`packages/` is the **user mod root**, not an installer-managed runtime path. The runtime only reads it: `vise_core.dll` / `libvise_core.so` and `vise-luau.asi` create nothing there and never write inside a package. A launcher, the user, or the mod manager owns every byte under `packages/`, and VISE upgrades must leave it intact. The root is fixed at `<runner-bin-dir>/packages/` on Windows and `$VISE_ROOT_DIR/packages/` on Linux; it has no `vise.ini` key. A root that is itself a symbolic link, junction, or reparse point is not followed: the scan is skipped and one warning is logged.
 
 A mod is exactly one directory:
 
@@ -185,11 +185,11 @@ The manifest is JSON (`schema` always `"vise.mod.v1"`):
 | Field | Required | Rule |
 | --- | --- | --- |
 | `schema` | yes | Must be `"vise.mod.v1"`. |
-| `id` | yes | Must equal the folder name; `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; not `lib`, `examples`, `.data`, `.disabled`, or a Windows reserved device name. |
+| `id` | yes | Must equal the folder name; `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; not `lib`, `examples`, `.data`, `.disabled`, or a Windows reserved device name; must not end with `.` or contain `..` (`vise.storage` stem rules). |
 | `entry` | yes | Relative regular `.luau` file inside the package, `/` separators, no escapes or symlinks. |
 | `name` | no | Display name; defaults to `id`. |
 | `version` | no | Free-form version string. |
-| `plugins` | no | Relative `.asi`/`.so` files inside the package. Only listed files load; bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, and their `lib`-prefixed `.so` equivalents) are rejected. |
+| `plugins` | no | Relative `.asi`/`.so` files inside the package. Only listed files load; bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, and their `lib`-prefixed `.so` equivalents) are rejected. Declared filenames are globally unique across packages (a later duplicate is skipped with one log line), and an absent declared file is skipped with one warning without invalidating the package. |
 | `load_order` | no | Integer ordering among packages only (default `0`). |
 
 Runtime rules a launcher can rely on:

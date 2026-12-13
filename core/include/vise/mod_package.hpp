@@ -57,6 +57,12 @@ inline constexpr std::string_view default_entry = "scripts/main.luau";
 inline constexpr std::size_t max_manifest_bytes = 64u * 1024u;
 inline constexpr std::size_t max_id_bytes = 64u;
 inline constexpr std::size_t max_relative_path_bytes = 512u;
+// Per-package caps shared by core and the Luau adapter. A package over either
+// limit is invalid as a whole: core must not load natives from a package that
+// Luau refuses (or the reverse), and an over-cap package never half-loads.
+inline constexpr std::size_t max_package_files = 256u;
+inline constexpr std::uintmax_t max_package_bytes = 32ull * 1024ull * 1024ull;
+inline constexpr std::size_t max_package_scan_entries = 1024u;
 
 struct PackageManifest {
     std::string schema;
@@ -83,6 +89,7 @@ enum class ManifestIssue {
     invalid_entry,
     invalid_plugin,
     invalid_load_order,
+    package_too_large,
     invalid_field_type,
 };
 
@@ -102,6 +109,7 @@ inline const char* manifest_issue_name(ManifestIssue issue) noexcept
     case ManifestIssue::invalid_entry: return "invalid_entry";
     case ManifestIssue::invalid_plugin: return "invalid_plugin";
     case ManifestIssue::invalid_load_order: return "invalid_load_order";
+    case ManifestIssue::package_too_large: return "package_too_large";
     case ManifestIssue::invalid_field_type: return "invalid_field_type";
     }
     return "unknown";
@@ -543,6 +551,13 @@ inline bool valid_package_id(std::string_view id, std::string* reason = nullptr)
     const auto lower = detail::ascii_lower(id);
     if (lower == "lib" || lower == "examples" || lower == ".data" || lower == ".disabled")
         return reject("id is reserved");
+    // `vise.storage` derives `<scripts_dir>/.data/<id>.json` from the id. These
+    // are the same stem rules storage applies, so an accepted package always
+    // gets working storage instead of silently losing it at runtime.
+    if (id.back() == '.')
+        return reject("id must not end with '.'");
+    if (id.find("..") != std::string_view::npos)
+        return reject("id must not contain '..'");
     const auto dot = lower.find('.');
     const auto stem = lower.substr(0, dot);
     if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
@@ -661,6 +676,122 @@ inline bool contained_regular_file(const std::filesystem::path& path,
     if (!path_is_within(canonical_file, canonical_root)) {
         reason = "'" + detail::path_to_utf8(path) + "' escapes the package directory";
         return false;
+    }
+    return true;
+}
+
+inline bool is_link_or_reparse_point(const std::filesystem::path& path)
+{
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (!ec && std::filesystem::is_symlink(status))
+        return true;
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    return false;
+#endif
+}
+
+// A declared native file may be absent: packages are allowed to ship optional
+// natives (the entry stays loadable, and the loader logs one warning and skips
+// it). The manifest still has to prove the path cannot escape, and an existing
+// file must be a plain regular file.
+inline bool contained_declared_file(const std::filesystem::path& path,
+                                    const std::filesystem::path& package_root,
+                                    std::string& reason)
+{
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    const bool missing = ec == std::errc::no_such_file_or_directory ||
+                         (!ec && status.type() == std::filesystem::file_type::not_found);
+    if (ec && !missing) {
+        reason = "cannot inspect '" + detail::path_to_utf8(path) + "': " + ec.message();
+        return false;
+    }
+    if (!missing) {
+        if (std::filesystem::is_symlink(status)) {
+            reason = "'" + detail::path_to_utf8(path) + "' must not be a symbolic link";
+            return false;
+        }
+        if (!std::filesystem::is_regular_file(status)) {
+            reason = "'" + detail::path_to_utf8(path) + "' is not a regular file";
+            return false;
+        }
+    }
+    const auto canonical_root = std::filesystem::weakly_canonical(package_root, ec);
+    if (ec) {
+        reason = "cannot resolve package root '" + detail::path_to_utf8(package_root) +
+                 "': " + ec.message();
+        return false;
+    }
+    const auto canonical_file = std::filesystem::weakly_canonical(path, ec);
+    if (ec) {
+        reason = "cannot resolve '" + detail::path_to_utf8(path) + "': " + ec.message();
+        return false;
+    }
+    if (!path_is_within(canonical_file, canonical_root)) {
+        reason = "'" + detail::path_to_utf8(path) + "' escapes the package directory";
+        return false;
+    }
+    return true;
+}
+
+// Enforces max_package_files/max_package_bytes for one package. Symlinks and
+// reparse points are never followed or counted.
+inline bool package_within_caps(const std::filesystem::path& package_root,
+                                std::string& reason)
+{
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(
+        package_root, std::filesystem::directory_options::skip_permission_denied, ec), end;
+    if (ec) {
+        reason = "the package directory cannot be read: " + ec.message();
+        return false;
+    }
+    std::size_t files = 0u;
+    std::uintmax_t bytes = 0u;
+    std::size_t scanned = 0u;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            reason = "the package directory cannot be read: " + ec.message();
+            return false;
+        }
+        if (++scanned > max_package_scan_entries) {
+            reason = "the package has more than " + std::to_string(max_package_scan_entries) +
+                     " entries";
+            return false;
+        }
+        if (is_link_or_reparse_point(it->path())) {
+            std::error_code status_ec;
+            if (std::filesystem::is_directory(it->status(status_ec)) && !status_ec)
+                it.disable_recursion_pending();
+            continue;
+        }
+        std::error_code status_ec;
+        const auto status = it->symlink_status(status_ec);
+        if (status_ec) {
+            reason = "a package entry cannot be read: " + status_ec.message();
+            return false;
+        }
+        if (!std::filesystem::is_regular_file(status))
+            continue;
+        if (++files > max_package_files) {
+            reason = "the package has more than " + std::to_string(max_package_files) + " files";
+            return false;
+        }
+        const std::uintmax_t size = it->file_size(status_ec);
+        if (status_ec) {
+            reason = "a package file's size cannot be read: " + status_ec.message();
+            return false;
+        }
+        bytes += size;
+        if (bytes > max_package_bytes) {
+            reason = "the package is over " + std::to_string(max_package_bytes) + " bytes";
+            return false;
+        }
     }
     return true;
 }
@@ -856,6 +987,13 @@ inline ManifestResult load_manifest_file(const std::filesystem::path& manifest_p
                           "failed while reading manifest '" +
                               detail::path_to_utf8(manifest_path) + "'");
     }
+    // Windows editors (Notepad) commonly save JSON as UTF-8 with a BOM. JSON
+    // itself does not allow one, so strip it instead of failing the manifest.
+    if (text.size() >= 3u && static_cast<unsigned char>(text[0]) == 0xEFu &&
+        static_cast<unsigned char>(text[1]) == 0xBBu &&
+        static_cast<unsigned char>(text[2]) == 0xBFu) {
+        text.erase(0u, 3u);
+    }
     return parse_manifest(text);
 }
 
@@ -875,11 +1013,19 @@ inline ManifestResult validate_manifest_for_folder(const PackageManifest& manife
 }
 
 // Reads, parses and fully validates `packages/<id>/vise.mod.json`, including
-// the folder-name identity rule and the entry/plugin files on disk.
+// the folder-name identity rule, the entry file, declared-plugin containment
+// and the shared per-package file/byte caps. Declared plugins may be absent;
+// native loading logs one warning and skips a missing file.
 inline ManifestResult load_package_manifest(const std::filesystem::path& package_root)
 {
-    auto result = load_manifest_file(package_root / detail::path_from_utf8(manifest_filename));
-    const auto folder_name = detail::path_to_utf8(package_root.filename());
+    // Accept the documented `packages/<id>/` form as well as iterator roots:
+    // a trailing separator leaves `filename()` empty.
+    std::filesystem::path root = package_root;
+    while (!root.has_filename() && root.has_parent_path() && root != root.parent_path())
+        root = root.parent_path();
+
+    auto result = load_manifest_file(root / detail::path_from_utf8(manifest_filename));
+    const auto folder_name = detail::path_to_utf8(root.filename());
     if (!result.valid) {
         result.detail = "package '" + folder_name + "': " + result.detail;
         return result;
@@ -892,21 +1038,26 @@ inline ManifestResult load_package_manifest(const std::filesystem::path& package
     }
 
     std::string file_reason;
-    const auto entry_path = package_root / detail::path_from_utf8(result.manifest.entry);
-    if (!contained_regular_file(entry_path, package_root, file_reason)) {
+    const auto entry_path = root / detail::path_from_utf8(result.manifest.entry);
+    if (!contained_regular_file(entry_path, root, file_reason)) {
         return make_issue(ManifestIssue::invalid_entry,
                           "package '" + folder_name + "': entry '" +
                               result.manifest.entry + "' is invalid: " + file_reason,
                           std::move(result.manifest));
     }
     for (const auto& plugin : result.manifest.plugins) {
-        const auto plugin_path = package_root / detail::path_from_utf8(plugin);
-        if (!contained_regular_file(plugin_path, package_root, file_reason)) {
+        const auto plugin_path = root / detail::path_from_utf8(plugin);
+        if (!contained_declared_file(plugin_path, root, file_reason)) {
             return make_issue(ManifestIssue::invalid_plugin,
                               "package '" + folder_name + "': plugin '" + plugin +
                                   "' is invalid: " + file_reason,
                               std::move(result.manifest));
         }
+    }
+    if (!package_within_caps(root, file_reason)) {
+        return make_issue(ManifestIssue::package_too_large,
+                          "package '" + folder_name + "': " + file_reason,
+                          std::move(result.manifest));
     }
 
     result.valid = true;
@@ -932,24 +1083,10 @@ struct PackageScan {
     std::vector<PackageEntry> invalid;
     // Symlinked/reparse-point package directories, skipped before parsing.
     std::vector<std::filesystem::path> skipped_links;
+    // Set when the `packages` root itself is a symlink/reparse point. The scan
+    // is then empty; hosts log this once instead of following the root.
+    std::string root_error;
 };
-
-inline bool is_link_or_reparse_point(const std::filesystem::path& path)
-{
-    std::error_code ec;
-    const auto status = std::filesystem::symlink_status(path, ec);
-    if (ec)
-        return false;
-    if (std::filesystem::is_symlink(status))
-        return true;
-#ifdef _WIN32
-    const auto attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES &&
-           (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-#else
-    return false;
-#endif
-}
 
 inline bool directory_exists(const std::filesystem::path& path)
 {
@@ -994,6 +1131,14 @@ inline bool package_order_less(const PackageEntry& lhs, const PackageEntry& rhs)
 inline PackageScan scan_packages(const std::filesystem::path& packages_root)
 {
     PackageScan scan{};
+    // The root is fixed under the runner root and is never followed. A
+    // symlink/junction/reparse-point root could load native code from outside
+    // the runner; hosts log `root_error` once and ignore the directory.
+    if (is_link_or_reparse_point(packages_root)) {
+        scan.root_error = "the packages root '" + detail::path_to_utf8(packages_root) +
+                          "' is a symbolic link or reparse point; not followed";
+        return scan;
+    }
     if (!directory_exists(packages_root))
         return scan;
 

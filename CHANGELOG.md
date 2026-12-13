@@ -105,6 +105,9 @@ Full release notes: [`docs/releases/v0.5.2.md`](docs/releases/v0.5.2.md).
 - **One-folder package core (`core/include/vise/mod_package.hpp`):** header-only `vise.mod.v1` manifest parser/validator and `packages/*/vise.mod.json` discovery (including `packages/.disabled/`), shared by core and the Luau plugin. Core now loads manifest-listed package plugins after the flat `plugins/` scan in `(load_order, id, path)` order, rejects nested bridge filenames, gives a package native file precedence over a flat copy of the same filename, and puts the runner root plus the package plugin directory on the native dependency search path.
 - **Package picture assets (`picture_load`, DX12 overlay):** core UI picture validation and `vise.ui.draw_image`/font resolution now accept absolute paths under `<runner>/packages/<id>/assets/` in addition to the existing flat `scripts/` containment, with the same canonical-containment and symlink rules. Flat behavior is unchanged.
 
+### Fixed
+- **Package contract hardening (`core/include/vise/mod_package.hpp`, `PluginManager`):** a missing declared package plugin no longer invalidates the package (native loading skips it with one warning); a symlinked/junction `packages` root is rejected in core and the Linux preload with one log line; package natives load in place and never create `.vise-hot` inside `packages/<id>/`; the 256-file/32-MiB cap moved into the shared scanner so core and Luau agree; package ids now reject trailing `.` and `..` (the `vise.storage` stem rules); duplicate declared plugin filenames across packages are skipped with the loser logged; manifests with a UTF-8 BOM parse; and `packages/<id>/` with a trailing separator no longer fails with `id_mismatch`.
+
 ---
 
 ## [0.5.0] - 2026-12-13
