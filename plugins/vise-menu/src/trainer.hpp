@@ -22,6 +22,7 @@
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
 #include "sdl3_gamepad.hpp"
+#include "stash_bag_catalog.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_spawn_timing.hpp"
 #include "vehicle_handling.hpp"
@@ -720,6 +721,7 @@ private:
         int cash_transfer_from = 1; // Transfer Money source bucket (same indices as cash_bucket)
         int cash_transfer_to = 0;   // Transfer Money destination bucket
         int64_t cash_transfer_amount = 0; // Typed Transfer Money amount (0 = not set)
+        int stash_bag_count = 1;          // Stash Bags page: bags per grant (1 or 2)
     };
 
     // Self > Criminal Profile (story temperament). Menu picks plus the script thread's last read.
@@ -990,6 +992,25 @@ private:
         double elapsed_sec = 0.0;
     };
 
+    enum class StashBagGrantPhase {
+        Idle,
+        WaitingGiveSubmit,
+        WaitingGiveTask,
+        WaitingInventory,
+    };
+
+    struct AsyncStashBagGrant {
+        StashBagGrantPhase phase = StashBagGrantPhase::Idle;
+        vise::NativeHandle owner_ped{};
+        std::uint32_t item_hash = 0u;
+        std::string label;
+        int requested = 0;
+        int held_before = 0;
+        int submit_retries = 0;
+        scarlett::AsyncEntityTask give_task{};
+        double elapsed_sec = 0.0;
+    };
+
     struct QueuedWeaponAcquire {
         uint32_t weapon_key = 0u;
         std::string display_name;
@@ -1238,6 +1259,7 @@ private:
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
+    void advance_stash_bag_grant(vise::NativeHandle ped, double dt);
     void advance_teleport(vise::NativeHandle ped, double dt);
     void advance_object_spawn(vise::NativeHandle ped, double dt);
     void advance_ped_morph(vise::NativeHandle ped, double dt);
@@ -1274,6 +1296,9 @@ private:
                                      bool spawn_beside = false);
     void begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                               const std::string& display_name, uint32_t ammo_qty);
+    void give_stash_bag(std::size_t preset_index, int requested);
+    [[nodiscard]] int count_carried_stash_bags(vise::NativeHandle ped) const noexcept;
+    [[nodiscard]] bool stash_bag_on_back(vise::NativeHandle ped) const noexcept;
     void begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index);
     void begin_weapon_loadout_preset(vise::NativeHandle ped, std::size_t preset_index);
     void save_current_weapon_loadout(vise::NativeHandle ped);
@@ -1341,6 +1366,7 @@ private:
     MenuPage build_self_anim_all_page();
     MenuPage build_self_anim_category_page(const std::string& category_id);
     MenuPage build_self_core_stats_page();
+    MenuPage build_self_stash_bags_page();
     MenuPage build_world_missions_page();
     MenuPage build_world_missions_list_page(bool verified_only);
     MenuPage build_mission_detail_page(std::size_t mission_idx);
@@ -1640,6 +1666,7 @@ private:
     AsyncVehicleSpawn pending_spawn_{};
     AsyncWeaponAcquire pending_weapon_{};
     std::deque<QueuedWeaponAcquire> pending_weapon_kit_queue_;
+    AsyncStashBagGrant pending_stash_bag_{};
     std::string pending_kit_name_;
     int pending_kit_granted_ = 0;
     AsyncTeleport pending_tp_{};

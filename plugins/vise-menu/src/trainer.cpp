@@ -1405,6 +1405,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     advance_live_dress_cleanup(ped);
     advance_vehicle_spawn(ped, dt);
     advance_weapon_acquire(ped, dt);
+    advance_stash_bag_grant(ped, dt);
     advance_object_spawn(ped, dt);
     advance_ped_morph(ped, dt);
     advance_bodyguard_spawn(ped, dt);
@@ -4799,6 +4800,204 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
     }
 }
 
+int Trainer::count_carried_stash_bags(vise::NativeHandle ped) const noexcept {
+    if (!ped.valid() || !inv_.ready()) {
+        return -1;
+    }
+    int attached = 0;
+    for (const uint32_t slot : stash_bags::kAttachSlotHashes) {
+        const auto entity = inv_.call<vise::NativeHandle>(
+            natives::hash::GET_ENTITY_ATTACHED_AT_SLOT, ped, slot);
+        if (entity.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entity)) {
+            ++attached;
+        }
+    }
+    if (attached > 0) {
+        return attached < static_cast<int>(stash_bags::kMaxCarriedBags)
+            ? attached
+            : static_cast<int>(stash_bags::kMaxCarriedBags);
+    }
+
+    const int32_t inv = inv_.call<int32_t>(
+        natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
+    if (inv == 0 || inv == -1) {
+        return -1;
+    }
+    int counts[stash_bags::kPresets.size()]{};
+    for (std::size_t i = 0u; i < stash_bags::kPresets.size(); ++i) {
+        const int64_t qty = inv_.call<int64_t>(
+            natives::hash::INVENTORY_GET_ITEM_QUANTITY_WITH_ITEMID,
+            inv, stash_bags::kPresets[i].item_hash, true);
+        const int64_t clamped = std::clamp<int64_t>(qty, 0, 99);
+        counts[i] = static_cast<int>(clamped);
+    }
+    return stash_bags::carried_count_from_quantities(counts[0], counts[1], counts[2]);
+}
+
+bool Trainer::stash_bag_on_back(vise::NativeHandle ped) const noexcept {
+    if (!ped.valid() || !inv_.ready()) {
+        return false;
+    }
+    for (const uint32_t slot : stash_bags::kAttachSlotHashes) {
+        const auto entity = inv_.call<vise::NativeHandle>(
+            natives::hash::GET_ENTITY_ATTACHED_AT_SLOT, ped, slot);
+        if (entity.valid() &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entity)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Trainer::give_stash_bag(std::size_t preset_index, int requested) {
+    if (preset_index >= stash_bags::kPresets.size()) {
+        return;
+    }
+    const int wanted = std::clamp(requested, 1, 2);
+    enqueue([this, preset_index, wanted]() {
+        if (!inv_.ready()) {
+            notify("Natives unavailable");
+            return;
+        }
+        if (pending_stash_bag_.phase != StashBagGrantPhase::Idle) {
+            notify("Stash bag grant already in progress");
+            return;
+        }
+        const auto ped = get_player_ped();
+        if (!ped.valid()) {
+            notify("Player not ready");
+            return;
+        }
+        const auto& preset = stash_bags::kPresets[preset_index];
+        const int held = count_carried_stash_bags(ped);
+        if (held < 0) {
+            notify("Player inventory unavailable");
+            return;
+        }
+        const int count = stash_bags::grant_count(wanted, held);
+        if (count <= 0) {
+            notify("Already carrying two stash bags");
+            return;
+        }
+
+        scarlett::AsyncEntityTask task{};
+        std::string reason;
+        if (scarlett::submit_give_item_task(inv_, ped, preset.item_hash, count, task, &reason)) {
+            pending_stash_bag_ = {};
+            pending_stash_bag_.phase = StashBagGrantPhase::WaitingGiveTask;
+            pending_stash_bag_.owner_ped = ped;
+            pending_stash_bag_.item_hash = preset.item_hash;
+            pending_stash_bag_.label = preset.label;
+            pending_stash_bag_.requested = count;
+            pending_stash_bag_.held_before = held;
+            pending_stash_bag_.give_task = task;
+            notify(std::string("Giving ") + std::to_string(count) + " " + preset.label + "...");
+            return;
+        }
+        if (scarlett::is_transient_task_token_reason(reason)) {
+            pending_stash_bag_ = {};
+            pending_stash_bag_.phase = StashBagGrantPhase::WaitingGiveSubmit;
+            pending_stash_bag_.owner_ped = ped;
+            pending_stash_bag_.item_hash = preset.item_hash;
+            pending_stash_bag_.label = preset.label;
+            pending_stash_bag_.requested = count;
+            pending_stash_bag_.held_before = held;
+            pending_stash_bag_.submit_retries = 1;
+            notify(std::string("Preparing ") + preset.label + "...");
+            return;
+        }
+        notify(std::string("Stash bag grant refused: ") + preset.label +
+               (reason.empty() ? std::string() : (" (" + reason + ")")));
+    });
+}
+
+void Trainer::advance_stash_bag_grant(vise::NativeHandle ped, double dt) {
+    if (pending_stash_bag_.phase == StashBagGrantPhase::Idle) {
+        return;
+    }
+    pending_stash_bag_.elapsed_sec += std::isfinite(dt) && dt > 0.0 ? dt : 0.0;
+
+    auto fail = [this](const std::string& why) {
+        const std::string label = pending_stash_bag_.label;
+        pending_stash_bag_ = {};
+        notify("Stash bag grant failed: " + label + " (" + why + ")");
+    };
+
+    if (pending_stash_bag_.owner_ped.valid() &&
+        (!ped.valid() || !handles_equal(ped, pending_stash_bag_.owner_ped))) {
+        pending_stash_bag_ = {};
+        return;
+    }
+
+    if (pending_stash_bag_.phase == StashBagGrantPhase::WaitingGiveSubmit) {
+        constexpr int kMaxSubmitRetries = 90;
+        scarlett::AsyncEntityTask task{};
+        std::string reason;
+        if (scarlett::submit_give_item_task(
+                inv_, ped, pending_stash_bag_.item_hash, pending_stash_bag_.requested,
+                task, &reason)) {
+            pending_stash_bag_.phase = StashBagGrantPhase::WaitingGiveTask;
+            pending_stash_bag_.give_task = task;
+            pending_stash_bag_.elapsed_sec = 0.0;
+            return;
+        }
+        if (scarlett::is_transient_task_token_reason(reason) &&
+            pending_stash_bag_.submit_retries < kMaxSubmitRetries &&
+            pending_stash_bag_.elapsed_sec <= 6.0) {
+            ++pending_stash_bag_.submit_retries;
+            return;
+        }
+        fail(reason.empty() ? "give task could not be submitted" : reason);
+        return;
+    }
+
+    if (pending_stash_bag_.phase == StashBagGrantPhase::WaitingGiveTask) {
+        if (pending_stash_bag_.give_task.active) {
+            vise::NativeHandle unused{};
+            bool refused = false;
+            const int poll = scarlett::poll_async_entity_task(
+                pending_stash_bag_.give_task, unused, refused);
+            if (poll == 0 && pending_stash_bag_.elapsed_sec < 5.0) {
+                return;
+            }
+            if (poll < 0) {
+                fail(refused ? "engine refused the item" : "give task failed");
+                return;
+            }
+        }
+        pending_stash_bag_.phase = StashBagGrantPhase::WaitingInventory;
+        pending_stash_bag_.elapsed_sec = 0.0;
+        return;
+    }
+
+    if (pending_stash_bag_.phase == StashBagGrantPhase::WaitingInventory) {
+        const int held = count_carried_stash_bags(ped);
+        const int delta = held - pending_stash_bag_.held_before;
+        const bool on_back = stash_bag_on_back(ped);
+        if ((held >= 0 && delta >= pending_stash_bag_.requested) ||
+            (on_back && delta >= 1)) {
+            const int granted = delta > 0 ? delta : pending_stash_bag_.requested;
+            const std::string label = pending_stash_bag_.label;
+            pending_stash_bag_ = {};
+            char buf[192]{};
+            std::snprintf(buf, sizeof(buf), "Gave %d %s%s", granted, label.c_str(),
+                          on_back ? " - bag is on your back"
+                                  : " - item added, no bag object attached");
+            notify(buf);
+            return;
+        }
+        if (pending_stash_bag_.elapsed_sec >= 4.0) {
+            const std::string label = pending_stash_bag_.label;
+            pending_stash_bag_ = {};
+            char buf[192]{};
+            std::snprintf(buf, sizeof(buf),
+                          "Stash bag grant did not confirm: %s (check your character; held=%d)",
+                          label.c_str(), held);
+            notify(buf);
+        }
+    }
+}
+
 void Trainer::begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index) {
     if (!inv_.ready() || !ped.valid() || kit_index >= kCuratedWeaponKits.size()) {
         notify("Player or natives unavailable");
@@ -8017,6 +8216,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "self_anim_all")       return build_self_anim_all_page();
     if (menu_id.rfind("anim_cat_", 0) == 0) return build_self_anim_category_page(menu_id);
     if (menu_id == "self_core_stats")     return build_self_core_stats_page();
+    if (menu_id == "self_stash_bags")     return build_self_stash_bags_page();
     if (menu_id == "wanted")          return build_wanted_page();
     if (menu_id == "wanted_record")   return build_wanted_record_page();
     if (menu_id == "vehicle")         return build_vehicle_page();
@@ -8304,6 +8504,11 @@ MenuPage Trainer::build_self_page() {
         }
         p.rows.push_back(std::move(core_row));
     }
+
+    p.rows.push_back(make_submenu(
+        "Stash Bags (Testing)",
+        "Give the character the game's stash-bag loot containers (1 or 2) so vehicle storage has something real to stow.",
+        "self_stash_bags"));
 
     p.rows.push_back(make_toggle("God Mode", "Applies both player and entity invincibility.", st.god_mode,
         [this](bool v) {
@@ -20827,6 +21032,58 @@ void Trainer::sample_core_stats_tick(vise::NativeHandle ped, double dt) {
     if (snap.valid) {
         core_stats_.attr_ranks = snap.attr_ranks;
     }
+}
+
+MenuPage Trainer::build_self_stash_bags_page() {
+    SelfState st{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        st = self_;
+    }
+    const int count = std::clamp(st.stash_bag_count, 1, 2);
+
+    MenuPage p{};
+    p.id = "self_stash_bags";
+    p.subtitle = "STASH BAGS (TESTING)";
+
+    p.rows.push_back(make_section("GIVE LOOT BAGS"));
+
+    p.rows.push_back(make_choice(
+        "Bags per Grant",
+        "The character has two stash-bag holder slots; a grant never exceeds the free ones.",
+        {"1 bag", "2 bags"},
+        count - 1,
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            self_.stash_bag_count = std::clamp(idx + 1, 1, 2);
+        }));
+
+    for (std::size_t i = 0u; i < stash_bags::kPresets.size(); ++i) {
+        const auto& preset = stash_bags::kPresets[i];
+        char desc[256]{};
+        std::snprintf(desc, sizeof(desc),
+                      "%s Gives %d bag%s through the game's give-item task.",
+                      preset.description, count, count == 1 ? "" : "s");
+        p.rows.push_back(make_action(
+            preset.label,
+            desc,
+            [this, i, count]() { give_stash_bag(i, count); },
+            "GIVE"));
+    }
+
+    p.rows.push_back(make_section("NOTES"));
+
+    p.rows.push_back(make_action(
+        "These are the game's own loot containers",
+        "A stash bag is an inventory item under the character's bag holder and a bag object on their back. The vehicle storage mod's STOW BAG action can move the real item into a boat, helicopter, or plane.",
+        []() {}));
+
+    p.rows.push_back(make_action(
+        "Two bags per character",
+        "The game gives each protagonist two holder slots (0x2A0DE6F6 and 0x42ED18B0). The menu refuses a third bag and retries the give task while the engine is busy.",
+        []() {}));
+
+    return p;
 }
 
 MenuPage Trainer::build_self_core_stats_page() {

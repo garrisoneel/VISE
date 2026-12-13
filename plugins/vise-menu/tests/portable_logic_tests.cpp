@@ -21,6 +21,7 @@
 #include "scenario_catalog.hpp"
 #include "scarlett_runtime.hpp"
 #include "sdl3_gamepad.hpp"
+#include "stash_bag_catalog.hpp"
 #include "vehicle_catalog.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
@@ -3530,6 +3531,36 @@ void test_vehicle_spawn_timing() {
     }
 }
 
+void test_stash_bag_catalog() {
+    using namespace vise_menu::stash_bags;
+
+    CHECK(kItemNarcotics == 0x8C703474u);
+    CHECK(kItemJewelryA == 0x970D49AEu);
+    CHECK(kItemJewelryB == 0x0F8B3AA4u);
+    CHECK(kPresets.size() == 3u);
+    CHECK(is_stash_bag_item(kItemNarcotics));
+    CHECK(is_stash_bag_item(kItemJewelryA));
+    CHECK(is_stash_bag_item(kItemJewelryB));
+    CHECK(!is_stash_bag_item(0u));
+    CHECK(!is_stash_bag_item(kHolderItemHash));
+
+    CHECK(grant_count(1, 0) == 1);
+    CHECK(grant_count(2, 0) == 2);
+    CHECK(grant_count(2, 1) == 1);
+    CHECK(grant_count(1, 1) == 1);
+    CHECK(grant_count(1, 2) == 0);
+    CHECK(grant_count(2, 2) == 0);
+    CHECK(grant_count(2, 3) == 0);
+    CHECK(grant_count(-1, 0) == 0);
+    CHECK(grant_count(2, -1) == 0);
+
+    CHECK(carried_count_from_quantities(0, 0, 0) == 0);
+    CHECK(carried_count_from_quantities(1, 0, 0) == 1);
+    CHECK(carried_count_from_quantities(1, 1, 0) == 2);
+    CHECK(carried_count_from_quantities(1, 1, 1) == 2);
+    CHECK(carried_count_from_quantities(-1, 0, 0) == 0);
+}
+
 int main() {
     test_vehicle_spawn_timing();
     test_float_step_decimals();
@@ -3571,6 +3602,7 @@ int main() {
     test_criminal_record_logic();
     test_criminal_profile();
     test_relationship_logic();
+    test_stash_bag_catalog();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

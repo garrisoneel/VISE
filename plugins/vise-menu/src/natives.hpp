@@ -395,8 +395,10 @@ inline constexpr uint64_t INVENTORY_GET_INVENTORY_ITEM           = 0x3B546F7668F
 inline constexpr uint64_t INVENTORY_GET_ITEM_CHILD               = 0xD4C7C4BB3265B7A0ULL; // (i32 inv, const u64* guid, i32 index, void* outRec128) -> b (4 -> 1)
 inline constexpr uint64_t INVENTORY_EQUIP_ITEM_WITH_GUID         = 0x7AD89F2F8CBCEE1DULL; // (i32 inv, const u64* guid, b on, u32 reason) -> i32 (4 -> 1)
 inline constexpr uint64_t INVENTORY_GET_ITEM_QUANTITY_IN_PATHSET = 0xF130826A5222E183ULL; // (i32, u32, u32) -> i64 (3 -> 1)
+inline constexpr uint64_t INVENTORY_GET_ITEM_QUANTITY_WITH_ITEMID = 0x0368842118780FA2ULL; // (i32 inv, u32 itemHash, b includeDisabled) -> i64 (3 -> 1)
 inline constexpr uint64_t SET_LONGARM_CARRY_LIMIT                = 0x8534B36C6846E0EFULL; // (i32 invId, u32 limit [0..50]) -> b (2 -> 1)
 inline constexpr uint64_t RESET_LONGARM_CARRY_LIMIT              = 0xE099B0504524EC04ULL; // (i32 invId) -> b (1 -> 1)
+inline constexpr uint64_t GET_ENTITY_ATTACHED_AT_SLOT            = 0x198C46E39DEC3567ULL; // (Entity, u32 slot) -> Entity (2 -> 1)
 
 // Streaming & Models
 inline constexpr uint64_t REQUEST_MODEL                      = 0x9DB903CF05D701C5ULL; // (u64) -> void (1 -> 0)
