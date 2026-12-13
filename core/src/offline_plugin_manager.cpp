@@ -32,16 +32,7 @@ std::u8string ascii_lower(std::u8string value)
 
 bool is_bridge(const std::filesystem::path& path)
 {
-    auto name = ascii_lower(path.filename().u8string());
-    if (name.ends_with(u8".asi")) {
-        name.resize(name.size() - 4);
-    } else if (name.starts_with(u8"lib") && name.ends_with(u8".so")) {
-        name = name.substr(3, name.size() - 6);
-    } else {
-        return false;
-    }
-    return name == u8"vise-menu" || name == u8"vise-luau" ||
-           name == u8"vise-vfs" || name == u8"vise-mnk";
+    return mod_package::is_bridge_plugin_name(plugin_display_name(path));
 }
 
 std::filesystem::path normalized_path(const std::filesystem::path& path)
@@ -211,10 +202,12 @@ PluginManager::LoadedPlugin* PluginManager::find_path(const std::filesystem::pat
     return found != plugins_.end() ? &*found : nullptr;
 }
 
-PluginManager::LoadedPlugin& PluginManager::add_plugin(const std::filesystem::path& path)
+PluginManager::LoadedPlugin& PluginManager::add_plugin(
+    const std::filesystem::path& path,
+    std::vector<std::filesystem::path> dependency_dirs)
 {
     return plugins_.emplace_back(LoadedPlugin{path, plugin_display_name(path), is_bridge(path),
-                                             false, nullptr});
+                                             false, std::move(dependency_dirs), nullptr});
 }
 
 std::filesystem::path PluginManager::shadow_directory(const std::filesystem::path& plugins_dir)
@@ -302,8 +295,14 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
         }
     }
 
-    const auto parent_dir = source.parent_path().parent_path();
-    auto module = std::make_unique<OfflineModule>(target, shadow, parent_dir);
+    auto dependency_dirs = plugin.dependency_dirs;
+    if (dependency_dirs.empty()) {
+        const auto parent_dir = source.parent_path().parent_path();
+        if (!parent_dir.empty())
+            dependency_dirs.push_back(parent_dir);
+    }
+    auto module = std::make_unique<OfflineModule>(target, shadow, std::filesystem::path{},
+                                                  dependency_dirs);
     if (!module->loaded())
         return make_load_error(*module, source);
     const auto entry = plain ? nullptr : module->own_symbol<vise_plugin_entry_fn>("vise_plugin_init");
@@ -346,7 +345,9 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
     return result;
 }
 
-PluginLoadDiagnostic PluginManager::load_plugin(const std::filesystem::path& path)
+PluginLoadDiagnostic PluginManager::load_plugin(
+    const std::filesystem::path& path,
+    const std::vector<std::filesystem::path>& dependency_dirs)
 {
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
@@ -365,7 +366,9 @@ PluginLoadDiagnostic PluginManager::load_plugin(const std::filesystem::path& pat
                 return error(path, PluginLoadError::init_failed, VISE_ERR_ALREADY_REGISTERED,
                              "already loaded");
         }
-        plugin = &add_plugin(normalized);
+        plugin = &add_plugin(normalized, dependency_dirs);
+    } else if (plugin->dependency_dirs.empty() && !dependency_dirs.empty()) {
+        plugin->dependency_dirs = dependency_dirs;
     }
     if (plugin->generation)
         return error(path, PluginLoadError::init_failed, VISE_ERR_ALREADY_REGISTERED, "already loaded");
@@ -380,7 +383,9 @@ PluginLoadDiagnostic PluginManager::load_plugin(const std::filesystem::path& pat
     return result;
 }
 
-DirectoryLoadReport PluginManager::load_directory(const std::filesystem::path& directory)
+DirectoryLoadReport PluginManager::load_directory(
+    const std::filesystem::path& directory,
+    const std::vector<ExcludedPlugin>& exclusions)
 {
     const auto root = normalized_path(directory);
     if (shadow_copy_)
@@ -390,6 +395,15 @@ DirectoryLoadReport PluginManager::load_directory(const std::filesystem::path& d
 
     DirectoryLoadReport report{};
     for (const auto& path : scan(root)) {
+        const auto filename = plugin_display_name(path);
+        const auto excluded = std::find_if(
+            exclusions.begin(), exclusions.end(), [&filename](const ExcludedPlugin& item) {
+                return mod_package::same_plugin_filename(filename, item.filename);
+            });
+        if (excluded != exclusions.end()) {
+            report.excluded.push_back(*excluded);
+            continue;
+        }
         auto result = load_plugin(path);
         if (result.plain)
             report.plain.push_back(std::move(result.plugin_name));
@@ -397,6 +411,47 @@ DirectoryLoadReport PluginManager::load_directory(const std::filesystem::path& d
             ++report.loaded;
         else
             report.failures.push_back(std::move(result));
+    }
+    return report;
+}
+
+PackageLoadReport PluginManager::load_package_plugins(
+    const mod_package::PackageScan& scan,
+    const std::filesystem::path& runner_root)
+{
+    PackageLoadReport report{};
+    for (const auto& ref : mod_package::package_plugin_load_list(scan)) {
+        const auto filename = plugin_display_name(ref.path);
+        if (mod_package::is_bridge_plugin_name(filename)) {
+            auto diagnostic = error(ref.path, PluginLoadError::invalid_metadata,
+                                    VISE_ERR_NOT_SUPPORTED,
+                                    "bridge plugins load only from the flat plugins directory");
+            diagnostic.message = "package '" + ref.package_id + "' plugin '" +
+                                 ref.relative_path + "': " + diagnostic.message;
+            report.rejected.push_back(std::move(diagnostic));
+            continue;
+        }
+
+        std::vector<std::filesystem::path> dependency_dirs;
+        if (!runner_root.empty())
+            dependency_dirs.push_back(runner_root);
+        const auto package_plugins_dir = ref.path.parent_path();
+        if (!package_plugins_dir.empty() &&
+            std::find(dependency_dirs.begin(), dependency_dirs.end(), package_plugins_dir) ==
+                dependency_dirs.end()) {
+            dependency_dirs.push_back(package_plugins_dir);
+        }
+
+        auto result = load_plugin(ref.path, dependency_dirs);
+        if (result.plain) {
+            report.plain.push_back(ref.package_id + "/" + ref.relative_path);
+        } else if (result.status == VISE_OK) {
+            ++report.loaded;
+        } else {
+            result.message = "package '" + ref.package_id + "' plugin '" + ref.relative_path +
+                             "': " + result.message;
+            report.failures.push_back(std::move(result));
+        }
     }
     return report;
 }

@@ -11,6 +11,7 @@
 #include <vise/interaction_text.hpp>
 #include <vise/outfit_collections.hpp>
 #include <vise/model_outfits.hpp>
+#include <vise/mod_package.hpp>
 #include <vise/outfit_items.hpp>
 #include <vise/vehicle_create.hpp>
 #include <vise/inline_hook.hpp>
@@ -5058,7 +5059,44 @@ private:
                     "plugins directory unavailable: '" + path_to_utf8(plugins_dir) + "'");
             }
 
-            const auto report = manager.load_directory(plugins_dir);
+            const std::filesystem::path packages_dir =
+                root_path / utf8_to_path(vise::mod_package::packages_directory_name);
+            const auto package_scan = vise::mod_package::scan_packages(packages_dir);
+            for (const auto& link : package_scan.skipped_links) {
+                log(VISE_LOG_WARN,
+                    "package path skipped (symbolic link or reparse point): '" +
+                        path_to_utf8(link) + "'");
+            }
+            for (const auto& invalid : package_scan.invalid) {
+                log(VISE_LOG_WARN, "package '" + invalid.id + "' skipped: " + invalid.error);
+            }
+            if (!package_scan.active.empty() || !package_scan.disabled.empty() ||
+                !package_scan.invalid.empty()) {
+                log(VISE_LOG_INFO,
+                    "package scan: active=" + std::to_string(package_scan.active.size()) +
+                        ", disabled=" + std::to_string(package_scan.disabled.size()) +
+                        ", invalid=" + std::to_string(package_scan.invalid.size()));
+            }
+
+            // A package is the explicit record for its native files, so it
+            // wins over a flat plugins/<name> copy of the same filename.
+            std::vector<vise::offline::PluginManager::ExcludedPlugin> package_exclusions;
+            for (const auto& declared :
+                 vise::mod_package::declared_package_plugins(package_scan)) {
+                const auto exists = std::find_if(
+                    package_exclusions.begin(), package_exclusions.end(),
+                    [&declared](const vise::offline::PluginManager::ExcludedPlugin& item) {
+                        return vise::mod_package::same_plugin_filename(item.filename,
+                                                                       declared.filename);
+                    });
+                if (exists == package_exclusions.end()) {
+                    package_exclusions.push_back(
+                        {declared.filename,
+                         "package '" + declared.package_id + "' provides this plugin"});
+                }
+            }
+
+            const auto report = manager.load_directory(plugins_dir, package_exclusions);
             for (const auto& plugin_name : manager.loaded_names()) {
                 log(VISE_LOG_INFO, "loaded plugin '" + plugin_name + "'");
             }
@@ -5070,10 +5108,35 @@ private:
             for (const auto& failure : report.failures) {
                 log(VISE_LOG_ERROR, failure.message);
             }
+            for (const auto& excluded : report.excluded) {
+                log(VISE_LOG_INFO,
+                    "flat plugin '" + excluded.filename + "' not loaded: " + excluded.reason);
+            }
             log(VISE_LOG_INFO,
                 "plugin directory load complete: loaded=" + std::to_string(report.loaded) +
                     ", failed=" + std::to_string(report.failures.size()) +
                     ", plain=" + std::to_string(report.plain.size()));
+
+            const auto package_report = manager.load_package_plugins(package_scan, root_path);
+            for (const auto& plugin_name : package_report.plain) {
+                log(VISE_LOG_INFO,
+                    "loaded plain package plugin '" + plugin_name +
+                        "' (no vise_plugin_init, so VISE keeps it loaded but does not call it)");
+            }
+            for (const auto& rejected : package_report.rejected) {
+                log(VISE_LOG_WARN, rejected.message);
+            }
+            for (const auto& failure : package_report.failures) {
+                log(VISE_LOG_ERROR, failure.message);
+            }
+            if (!package_scan.active.empty()) {
+                log(VISE_LOG_INFO,
+                    "package plugin load complete: loaded=" +
+                        std::to_string(package_report.loaded) + ", failed=" +
+                        std::to_string(package_report.failures.size()) + ", plain=" +
+                        std::to_string(package_report.plain.size()) + ", packages=" +
+                        std::to_string(package_scan.active.size()));
+            }
 
             const auto luau_set_gameui_bridge =
                 manager.find_loaded_symbol<vise_luau_set_gameui_bridge_fn>(
