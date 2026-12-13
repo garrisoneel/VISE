@@ -142,3 +142,40 @@ Result: build clean; `100% tests passed out of 106`. The new
   it resolves missing `NEEDED` names from the supplied directories on failure
   instead of permanently extending the process search path.
 - No game layer or `plugins/luau` files were touched; no game was run.
+
+## Follow-up: package picture assets
+
+The Luau plugin resolves `@/assets/...` to an absolute
+`<runner>/packages/<id>/assets/...` path, but core picture validation and the
+DX12 overlay only allowed `scripts_dir`. That gap is closed:
+
+- `GameUiRuntime` gained `packages_dir`, initialized by `init_game_ui` from
+  `core_dll` with the runner `packages/` directory.
+- `valid_picture_path` keeps the existing flat `scripts_dir` behavior
+  (relative and scripts-absolute paths) and then tries
+  `resolve_contained_package_asset_path` for the package root. Only
+  `<packages root>/<id>/assets/<file>` is allowed; the canonical target must
+  stay under the packages root, pass an `assets` component directly below a
+  package directory, and be a regular file. Symlinks that escape are rejected
+  by canonical containment, matching the flat check.
+- `Dx12ImGuiOverlay` now stores an asset root list. `set_asset_root` remains a
+  one-root convenience; `set_asset_roots({scripts_dir, packages_dir})` is used
+  by `core_dll` before binding the Luau UI bridge. Both `draw_image_texture`
+  and custom font loading resolve through `resolve_overlay_asset_path`, which
+  tries the flat root first and then each package root's `<id>/assets` rule.
+- `overlay_asset_validation.hpp` owns the shared package asset resolver, so the
+  game-UI path check and the overlay use identical containment semantics.
+
+Tests: `vise.core.mod_package` now exercises the package asset resolver with a
+temp `packages/` tree (absolute and relative asset paths, non-`assets` files,
+`..` traversal, outside-root paths, missing files, and an escaping symlink) plus
+the overlay root list. `vise.offline.game_ui` (the fake game-UI suite) checks
+that an absolute package asset passes `picture_load` validation, a package
+script file and an outside file are rejected, and an absolute flat path inside
+`scripts_dir` still behaves as before.
+
+Verification after this follow-up: `cmake --build build-linux --parallel 4`
+clean, `ctest --test-dir build-linux --output-on-failure --no-tests=error`
+reports `100% tests passed out of 106`. `core_dll.cpp` and the DX12 overlay
+remain Windows-only and were not compiled on this Linux host; their shared
+resolver logic is compiled and covered by the tests above.
