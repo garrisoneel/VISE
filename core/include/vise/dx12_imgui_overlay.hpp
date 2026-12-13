@@ -161,8 +161,11 @@ public:
     void set_config(const Config& config) noexcept;
     Config config() const noexcept;
 
-    // Directory that vise.ui.draw_image paths are resolved under.
+    // Directory that vise.ui.draw_image paths are resolved under. The first
+    // root is the flat scripts directory; later roots are runner `packages/`
+    // roots that additionally allow `<id>/assets/...` files.
     void set_asset_root(const std::filesystem::path& root);
+    void set_asset_roots(const std::vector<std::filesystem::path>& roots);
 
     // Discovers DX12 COM vtables via probe_dx12_vtables and installs Present,
     // ResizeBuffers, and ExecuteCommandLists hooks process-wide.
@@ -423,7 +426,7 @@ private:
     void* core_observer_ctx_ = nullptr;
 
     std::unordered_map<std::string, CachedTexture> images_{};
-    std::filesystem::path asset_root_{};
+    std::vector<std::filesystem::path> asset_roots_{};
 
     struct FontEntry {
         uint32_t handle = 0;

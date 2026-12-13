@@ -1,4 +1,5 @@
 #include <vise/mod_package.hpp>
+#include <vise/overlay_asset_validation.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/offline_plugin_manager.hpp>
 
@@ -31,6 +32,12 @@ void check(bool condition, const char* expression, const char* test, int line)
 }
 
 #define CHECK(expr) check((expr), #expr, __func__, __LINE__)
+
+std::string utf8(const std::filesystem::path& path)
+{
+    const auto text = path.u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
 
 class ScopedTempDir {
 public:
@@ -412,6 +419,58 @@ void test_plugin_ordering()
     }
 }
 
+void test_package_asset_paths()
+{
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-package-assets"));
+    const auto packages = temp.path() / "packages";
+    const auto assets = packages / "vise_trailer" / "assets";
+    const auto scripts = packages / "vise_trailer" / "scripts";
+    CHECK(write_file(assets / "icon.png", "png"));
+    CHECK(write_file(scripts / "main.luau", "--"));
+    CHECK(write_file(temp.path() / "outside.png", "png"));
+    CHECK(write_file(packages / "vise_trailer" / "root.png", "png"));
+
+    std::filesystem::path target;
+    const auto icon = assets / "icon.png";
+    CHECK(vise::core::resolve_contained_package_asset_path(
+        packages, utf8(icon), target));
+    CHECK(target == std::filesystem::weakly_canonical(icon));
+
+    target.clear();
+    CHECK(vise::core::resolve_contained_package_asset_path(
+        packages, "vise_trailer/assets/icon.png", target));
+    CHECK(!target.empty());
+
+    CHECK(!vise::core::resolve_contained_package_asset_path(
+        packages, utf8(scripts / "main.luau"), target));
+    CHECK(!vise::core::resolve_contained_package_asset_path(
+        packages, "vise_trailer/assets/../scripts/main.luau", target));
+    CHECK(!vise::core::resolve_contained_package_asset_path(
+        packages, utf8(packages / "vise_trailer" / "root.png"), target));
+    CHECK(!vise::core::resolve_contained_package_asset_path(
+        packages, utf8(temp.path() / "outside.png"), target));
+    CHECK(!vise::core::resolve_contained_package_asset_path(
+        packages, "vise_trailer/assets/missing.png", target));
+
+#ifndef _WIN32
+    std::error_code link_ec;
+    std::filesystem::create_symlink(temp.path() / "outside.png", assets / "link.png",
+                                    link_ec);
+    CHECK(!link_ec);
+    CHECK(!vise::core::resolve_contained_package_asset_path(
+        packages, utf8(assets / "link.png"), target));
+#endif
+
+    const auto flat_root = temp.path() / "flat";
+    CHECK(write_file(flat_root / "flat.png", "png"));
+    std::vector<std::filesystem::path> roots{flat_root, packages};
+    CHECK(vise::core::resolve_overlay_asset_path(roots, "flat.png", target));
+    CHECK(vise::core::resolve_overlay_asset_path(roots, utf8(icon), target));
+    CHECK(!vise::core::resolve_overlay_asset_path(roots, utf8(scripts / "main.luau"),
+                                                  target));
+}
+
 void test_manager_flat_exclusion_and_package_load()
 {
     ScopedTempDir temp;
@@ -522,6 +581,7 @@ int main()
     test_discovery();
     test_entry_symlink_escape();
     test_plugin_ordering();
+    test_package_asset_paths();
     test_manager_flat_exclusion_and_package_load();
     test_manager_rejects_nested_bridge();
 

@@ -240,6 +240,7 @@ bool init_game_ui(
     uint32_t image_size,
     std::string_view build,
     std::string_view scripts_dir,
+    std::string_view packages_dir,
     NativeRegistry* natives,
     bool (*thread_ready)() noexcept,
     bool (*script_ready)() noexcept,
@@ -255,6 +256,9 @@ struct GameUiRuntime {
     GameUiGame game{};
     NativeRegistry* natives = nullptr;
     std::string scripts_dir;
+    // Runner `packages/` root. Picture paths may name
+    // `<packages_dir>/<package id>/assets/...` in addition to scripts_dir.
+    std::string packages_dir;
     uint64_t image_base = 0u;
     bool (*thread_ready)() noexcept = nullptr;
     bool (*script_ready)() noexcept = nullptr;

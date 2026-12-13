@@ -4499,9 +4499,13 @@ private:
             uint32_t game_ui_hud_missing = 0u;
             const std::string game_ui_scripts_dir =
                 path_to_utf8(root_path / utf8_to_path(config.scripts_dir));
+            const std::string game_ui_packages_dir =
+                path_to_utf8(root_path /
+                             utf8_to_path(vise::mod_package::packages_directory_name));
             const bool game_ui_ready = vise::core::init_game_ui(
                 g_game_ui, matched_base, match->identity.image_size, matched_profile->build,
-                game_ui_scripts_dir, &native_registry, &has_valid_title_thread_tls,
+                game_ui_scripts_dir, game_ui_packages_dir, &native_registry,
+                &has_valid_title_thread_tls,
                 &has_valid_title_script, &log_game_ui_message, nullptr, game_ui_hud_verified,
                 game_ui_hud_missing);
 
@@ -5243,7 +5247,10 @@ private:
                     }
                 });
                 if (luau_set_ui_bridge != nullptr && luau_dispatch_ui != nullptr) {
-                    overlay.set_asset_root(scripts_dir);
+                    overlay.set_asset_roots(
+                        {scripts_dir,
+                         root_path / utf8_to_path(
+                                          vise::mod_package::packages_directory_name)});
                     const auto imgui_bridge = vise::core::make_imgui_ui_draw_bridge();
                     luau_ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
                     luau_ui_bridge.ctx = imgui_bridge.ctx;

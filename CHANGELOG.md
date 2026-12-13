@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - **One-folder package core (`core/include/vise/mod_package.hpp`):** header-only `vise.mod.v1` manifest parser/validator and `packages/*/vise.mod.json` discovery (including `packages/.disabled/`), shared by core and the Luau plugin. Core now loads manifest-listed package plugins after the flat `plugins/` scan in `(load_order, id, path)` order, rejects nested bridge filenames, gives a package native file precedence over a flat copy of the same filename, and puts the runner root plus the package plugin directory on the native dependency search path.
+- **Package picture assets (`picture_load`, DX12 overlay):** core UI picture validation and `vise.ui.draw_image`/font resolution now accept absolute paths under `<runner>/packages/<id>/assets/` in addition to the existing flat `scripts/` containment, with the same canonical-containment and symlink rules. Flat behavior is unchanged.
 
 ---
 
