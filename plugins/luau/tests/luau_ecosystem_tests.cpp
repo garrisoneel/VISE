@@ -11,6 +11,7 @@
 #include "../src/input_pad.hpp"
 #include "../src/linux_evdev_input.hpp"
 #include "../src/luau_config.hpp"
+#include "../src/package_watch.hpp"
 #include "../src/opus_audio.hpp"
 #include "../src/storage.hpp"
 #include <vise/offline_plugin.hpp>
@@ -6428,6 +6429,377 @@ bool list_menu_helpers_tests()
             CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(list_logged(host, "list_menu: natives are not available here (offline host); nothing to do"));
         CHECK(host.logs.tick_failures == 0u && host.logs.reload_failures == 0u);
+        host.plugin.stop();
+    }
+
+    return true;
+}
+
+
+// Writes UTF-8 text, creating parent directories. Returns false on any I/O error.
+bool write_text_file(const std::filesystem::path& file, std::string_view text)
+{
+    std::error_code ec;
+    const auto parent = file.parent_path();
+    if (!parent.empty())
+        std::filesystem::create_directories(parent, ec);
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out)
+        return false;
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    out.close();
+    return !!out;
+}
+
+bool packages_tests()
+{
+    // 1. Manifest validation, id rules, entry containment and discovery.
+    {
+        TempDir dir("packages-manifest");
+        CHECK(!dir.path.empty());
+        const auto packages = dir.path / "packages";
+        const auto good = packages / "good_pkg";
+        CHECK(write_text_file(good / "vise.mod.json", R"({
+            "schema": "vise.mod.v1",
+            "id": "good_pkg",
+            "name": "Good Package",
+            "version": "1.2.3",
+            "entry": "scripts/main.luau",
+            "load_order": 3
+        })"));
+        CHECK(write_text_file(good / "scripts/main.luau", "return 1\n"));
+        CHECK(write_text_file(good / "scripts/lib/core.luau", "return {}\n"));
+        CHECK(write_text_file(good / "assets/icon.png", "png"));
+
+        std::string error;
+        auto info = vise::luau::load_package_manifest(good, error);
+        CHECK(info.has_value());
+        CHECK(info->id == "good_pkg" && info->name == "Good Package");
+        CHECK(info->version == "1.2.3" && info->entry == "scripts/main.luau");
+        CHECK(info->load_order == 3);
+        CHECK(vise::luau::resolve_package_module_path(info->root, "core").has_value());
+        CHECK(vise::luau::resolve_package_asset(*info, "assets/icon.png").has_value());
+        CHECK(!vise::luau::resolve_package_asset(*info, "../outside.png").has_value());
+        CHECK(!vise::luau::resolve_package_asset(*info, "/etc/passwd").has_value());
+        CHECK(!vise::luau::resolve_package_asset(*info, "assets/missing.png").has_value());
+        CHECK(!vise::luau::resolve_package_asset(*info, "").has_value());
+        CHECK(!vise::luau::resolve_package_module_path(info->root, "../core").has_value());
+        CHECK(!vise::luau::resolve_package_module_path(info->root, "missing").has_value());
+        CHECK(vise::luau::is_valid_package_id("A_1.2-3"));
+        CHECK(!vise::luau::is_valid_package_id(""));
+        CHECK(!vise::luau::is_valid_package_id("a b"));
+        CHECK(!vise::luau::is_valid_package_id("lib"));
+        CHECK(!vise::luau::is_valid_package_id(".data"));
+        CHECK(!vise::luau::is_valid_package_id(".disabled"));
+        CHECK(!vise::luau::is_valid_package_id("CON"));
+
+        // Omitted entry defaults to scripts/main.luau.
+        const auto default_entry = packages / "default_entry";
+        CHECK(write_text_file(default_entry / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "default_entry"
+        })"));
+        CHECK(write_text_file(default_entry / "scripts/main.luau", "return 1\n"));
+        auto defaults = vise::luau::load_package_manifest(default_entry, error);
+        CHECK(defaults.has_value() && defaults->entry == "scripts/main.luau");
+        CHECK(defaults->name == "default_entry" && defaults->version.empty());
+
+        const auto mismatch = packages / "mismatch";
+        CHECK(write_text_file(mismatch / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "other_id", "entry": "scripts/main.luau"
+        })"));
+        CHECK(write_text_file(mismatch / "scripts/main.luau", "return 1\n"));
+        CHECK(!vise::luau::load_package_manifest(mismatch, error).has_value());
+        CHECK(error.find("folder name") != std::string::npos);
+
+        const auto bad_schema = packages / "bad_schema";
+        CHECK(write_text_file(bad_schema / "vise.mod.json", R"({
+            "schema": "vise.mod.v2", "id": "bad_schema", "entry": "scripts/main.luau"
+        })"));
+        CHECK(write_text_file(bad_schema / "scripts/main.luau", "return 1\n"));
+        CHECK(!vise::luau::load_package_manifest(bad_schema, error).has_value());
+        CHECK(error.find("schema") != std::string::npos);
+
+        const auto escape = packages / "escape";
+        CHECK(write_text_file(escape / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "escape", "entry": "../outside.luau"
+        })"));
+        CHECK(write_text_file(packages / "outside.luau", "return 1\n"));
+        CHECK(!vise::luau::load_package_manifest(escape, error).has_value());
+        CHECK(error.find("entry") != std::string::npos);
+
+        const auto missing = packages / "missing_entry";
+        CHECK(write_text_file(missing / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "missing_entry", "entry": "scripts/nope.luau"
+        })"));
+        CHECK(!vise::luau::load_package_manifest(missing, error).has_value());
+        CHECK(error.find("entry") != std::string::npos);
+
+        const auto not_luau = packages / "not_luau";
+        CHECK(write_text_file(not_luau / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "not_luau", "entry": "scripts/main.txt"
+        })"));
+        CHECK(write_text_file(not_luau / "scripts/main.txt", "return 1\n"));
+        CHECK(!vise::luau::load_package_manifest(not_luau, error).has_value());
+        CHECK(vise::luau::load_package_manifest(not_luau, error) == std::nullopt);
+
+        const auto bad_order = packages / "bad_order";
+        CHECK(write_text_file(bad_order / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "bad_order", "entry": "scripts/main.luau",
+            "load_order": 1.5
+        })"));
+        CHECK(write_text_file(bad_order / "scripts/main.luau", "return 1\n"));
+        CHECK(!vise::luau::load_package_manifest(bad_order, error).has_value());
+
+        // .disabled and folders without a manifest are not packages.
+        const auto disabled = packages / ".disabled" / "disabled_pkg";
+        CHECK(write_text_file(disabled / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "disabled_pkg", "entry": "scripts/main.luau"
+        })"));
+        CHECK(write_text_file(disabled / "scripts/main.luau", "return 1\n"));
+        std::filesystem::create_directories(packages / "no_manifest");
+
+        std::vector<std::string> lines;
+        const auto found = vise::luau::discover_packages(
+            packages, [&lines](std::string_view line) { lines.emplace_back(line); });
+        CHECK(found.size() == 2u);
+        CHECK(found[0].id == "default_entry" && found[1].id == "good_pkg");
+        CHECK(std::none_of(found.begin(), found.end(), [](const auto& package) {
+            return package.id == "disabled_pkg" || package.id == "no_manifest";
+        }));
+        CHECK(!lines.empty());
+        CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+            return line.find("'mismatch' skipped: id must equal the package folder name") !=
+                   std::string::npos;
+        }));
+    }
+
+    // 2. Entry/module/require, vise.mod, storage id, assets, duplicate flat
+    //    precedence, flat coexistence and hot reload.
+    struct AssetCalls {
+        std::string drawn;
+        std::string font;
+    } calls;
+    struct PictureCalls {
+        std::string path;
+        std::string name;
+        std::vector<std::string> names;
+    } picture;
+    {
+        TempDir root("packages-integration");
+        CHECK(!root.path.empty());
+        const auto scripts = root.path / "scripts";
+        CHECK(write_text_file(scripts / "lib/shared.luau", "return { name = 'shared' }\n"));
+        CHECK(write_text_file(scripts / "flat.luau", R"(
+            assert(vise.mod == nil, "flat scripts have no package manifest")
+            assert(require("shared").name == "shared")
+            vise.log("flat loaded")
+        )"));
+        CHECK(write_text_file(scripts / "dup.luau", "vise.log('flat dup loaded')\n"));
+
+        const auto packages = root.path / "packages";
+        std::error_code copy_ec;
+        std::filesystem::create_directories(packages, copy_ec);
+        CHECK(!copy_ec);
+        std::filesystem::copy(std::filesystem::path(luau_fixtures_dir) / "packages" / "vise_fixture",
+                              packages / "vise_fixture",
+                              std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::overwrite_existing,
+                              copy_ec);
+        CHECK(!copy_ec);
+
+        CHECK(write_text_file(packages / "dup" / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "dup", "name": "Dup", "entry": "scripts/main.luau"
+        })"));
+        CHECK(write_text_file(packages / "dup" / "scripts/main.luau", R"(
+            assert(require("shared").name == "shared")
+            vise.log("package dup loaded")
+        )"));
+
+        CHECK(write_text_file(packages / "asset_pkg" / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "asset_pkg", "name": "Assets", "entry": "scripts/main.luau"
+        })"));
+        CHECK(write_text_file(packages / "asset_pkg" / "scripts/main.luau", R"(
+            local key = vise.gameui.picture_load("@/assets/icon.png")
+            assert(type(key) == "string", tostring(key))
+            assert(type(vise.gameui.picture_load("@/assets/icon.png", "my_icon")) == "string")
+            vise.ui.on_hud(function()
+                vise.ui.draw_image("@/assets/icon.png", 0, 0, 10, 10, 1, 1, 1, 1)
+            end)
+            local font = vise.ui.load_font("@/assets/font.ttf", 12)
+            assert(font == 7, tostring(font))
+            assert(vise.storage.set("asset", true))
+            vise.log("asset loaded")
+        )"));
+        CHECK(write_text_file(packages / "asset_pkg" / "assets/icon.png",
+                              "\x89PNG\r\n\x1a\n"));
+        CHECK(write_text_file(packages / "asset_pkg" / "assets/font.ttf", "fixture-font"));
+
+        // A disabled copy is invisible.
+        CHECK(write_text_file(packages / ".disabled" / "disabled_pkg" / "vise.mod.json", R"({
+            "schema": "vise.mod.v1", "id": "disabled_pkg", "entry": "scripts/main.luau"
+        })"));
+        CHECK(write_text_file(packages / ".disabled" / "disabled_pkg" / "scripts/main.luau",
+                              "vise.log('disabled loaded')\n"));
+
+        vise_gameui_api_v1 gameui{};
+        gameui.size = sizeof(gameui);
+        gameui.version = VISE_GAMEUI_API_VERSION;
+        gameui.available = 1u;
+        gameui.ctx = &picture;
+        gameui.picture_load = [](void* ctx, const char* path, const char* name,
+                                 uint64_t* out_key) -> vise_status_t {
+            auto& state = *static_cast<PictureCalls*>(ctx);
+            state.path = path ? path : "";
+            state.name = name ? name : "";
+            state.names.emplace_back(state.name);
+            *out_key = 0x1234567890ABCDEFull;
+            return VISE_OK;
+        };
+
+        vise_luau_ui_bridge_v1 ui{};
+        ui.size = sizeof(ui);
+        ui.ctx = &calls;
+        ui.draw_image = [](void* ctx, const char* path, float, float, float, float, float, float,
+                           float, float) -> int {
+            static_cast<AssetCalls*>(ctx)->drawn = path ? path : "";
+            return 1;
+        };
+        ui.load_font = [](void* ctx, const char* path, float) -> uint32_t {
+            static_cast<AssetCalls*>(ctx)->font = path ? path : "";
+            return 7u;
+        };
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.set_ui_bridge && host.set_ui_bridge(&ui) == VISE_OK);
+        CHECK(host.set_gameui_bridge && host.set_gameui_bridge(&gameui) == VISE_OK);
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.dispatch_ui(0) == VISE_OK);
+
+        const auto count_info = [&host](std::string_view needle) {
+            return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
+                                 [needle](const std::string& line) {
+                                     return line.find(needle) != std::string::npos;
+                                 });
+        };
+        const auto has_info = [&host](std::string_view needle) {
+            return std::any_of(host.logs.infos.begin(), host.logs.infos.end(),
+                               [needle](const std::string& line) {
+                                   return line.find(needle) != std::string::npos;
+                               });
+        };
+        const auto has_warn = [&host](std::string_view needle) {
+            return std::any_of(host.logs.warns.begin(), host.logs.warns.end(),
+                               [needle](const std::string& line) {
+                                   return line.find(needle) != std::string::npos;
+                               });
+        };
+
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+        CHECK(count_info("fixture loaded ") == 1u);
+        CHECK(has_info("flat loaded"));
+        CHECK(has_info("package dup loaded"));
+        CHECK(!has_info("flat dup loaded"));
+        CHECK(!has_info("disabled loaded"));
+        CHECK(has_warn("Luau package 'dup' wins over flat script 'dup.luau'"));
+        CHECK(has_info("asset loaded"));
+
+        // Package storage is keyed by the package id, never by the entry stem.
+        std::string storage_text;
+        CHECK(read_file_text(scripts / ".data" / "vise_fixture.json", storage_text));
+        CHECK(storage_text.find("\"runs\"") != std::string::npos);
+        CHECK(!std::filesystem::exists(scripts / ".data" / "main.json"));
+        CHECK(read_file_text(scripts / ".data" / "asset_pkg.json", storage_text));
+
+        const auto expected_icon =
+            std::filesystem::weakly_canonical(packages / "asset_pkg" / "assets" / "icon.png");
+        const auto expected_font =
+            std::filesystem::weakly_canonical(packages / "asset_pkg" / "assets" / "font.ttf");
+        CHECK(std::filesystem::path(picture.path) == expected_icon);
+        CHECK(picture.names.size() == 2u);
+        CHECK(picture.names[0] == "asset_pkg/icon");
+        CHECK(picture.names[1] == "asset_pkg/my_icon");
+        CHECK(std::filesystem::path(calls.drawn) == expected_icon);
+        CHECK(std::filesystem::path(calls.font) == expected_font);
+
+        // Asset edits do not reload: the poll reads only .luau files.
+        CHECK(write_text_file(packages / "vise_fixture" / "assets" / "icon.png", "changed"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(count_info("fixture loaded ") == 1u);
+
+        // Shared scripts/lib edits still reload both flat consumers and packages.
+        CHECK(write_text_file(scripts / "lib/shared.luau",
+                              "return { name = 'shared' } -- edited\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(count_info("flat loaded") == 2u);
+        CHECK(count_info("package dup loaded") == 2u);
+
+        // Hot reload waits for two matching snapshots (250 ms each).
+        const auto fixture_entry = packages / "vise_fixture" / "scripts" / "main.luau";
+        std::string entry_text;
+        CHECK(read_file_text(fixture_entry, entry_text));
+        CHECK(write_text_file(fixture_entry, entry_text + "\nvise.log(\"fixture reloaded\")\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(count_info("fixture loaded ") == 1u);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(count_info("fixture loaded ") == 2u);
+        CHECK(has_info("fixture reloaded"));
+
+        // Any scripts/lib file change reloads the entry, even an unused module.
+        CHECK(write_text_file(packages / "vise_fixture" / "scripts/lib/extra.luau",
+                              "return {}\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(count_info("fixture loaded ") == 3u);
+
+        // A broken required module keeps the last good VM running.
+        const auto core_module = packages / "vise_fixture" / "scripts/lib/core.luau";
+        std::string core_source;
+        CHECK(read_file_text(core_module, core_source));
+        CHECK(write_text_file(core_module, "return (\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 1u);
+        CHECK(count_info("fixture loaded ") == 3u);
+        CHECK(write_text_file(core_module, core_source + "\n-- recovered\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 1u);
+        CHECK(count_info("fixture loaded ") == 4u);
+        CHECK(host.logs.tick_failures == 0u);
+        host.plugin.stop();
+    }
+
+    // 3. max_scripts counts one slot per package.
+    {
+        TempDir root("packages-slots");
+        CHECK(!root.path.empty());
+        CHECK(write_text_file(root.path / "vise.ini", "[vise]\nmax_scripts = 1\n"));
+        const auto scripts = root.path / "scripts";
+        std::filesystem::create_directories(scripts);
+        for (const char* id : {"a_pkg", "b_pkg"}) {
+            const auto package = root.path / "packages" / id;
+            const std::string manifest = std::string("{\"schema\":\"vise.mod.v1\",\"id\":\"") + id +
+                "\",\"entry\":\"scripts/main.luau\"}";
+            CHECK(write_text_file(package / "vise.mod.json", manifest));
+            CHECK(write_text_file(package / "scripts/main.luau",
+                                  std::string("vise.log('") + id + " loaded')\n"));
+        }
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        const auto info_count = [&host](std::string_view needle) {
+            return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
+                                 [needle](const std::string& line) {
+                                     return line.find(needle) != std::string::npos;
+                                 });
+        };
+        CHECK(info_count("a_pkg loaded") == 1u);
+        CHECK(info_count("b_pkg loaded") == 0u);
+        CHECK(std::any_of(host.logs.warns.begin(), host.logs.warns.end(),
+                          [](const std::string& line) {
+                              return line.find("max_scripts") != std::string::npos;
+                          }));
         host.plugin.stop();
     }
 
@@ -13745,6 +14117,8 @@ int main(int argc, char** argv)
         return menu_bridge_and_libs_tests() ? 0 : 1;
     if (scenario == "list_menu_helpers")
         return list_menu_helpers_tests() ? 0 : 1;
+    if (scenario == "packages")
+        return packages_tests() ? 0 : 1;
     if (scenario == "directory_watch")
         return directory_watch_unit_tests() ? 0 : 1;
     if (scenario == "unload")
@@ -13784,7 +14158,7 @@ int main(int argc, char** argv)
     if (scenario == "debug_draw")
         return debug_draw_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, or game_ui_map\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, or game_ui_map\n",
         stderr);
     return 2;
 }

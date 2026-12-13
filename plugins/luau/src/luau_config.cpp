@@ -327,12 +327,21 @@ LuauLimits load_luau_limits_for_scripts_dir(const std::filesystem::path& scripts
     return LuauLimits{};
 }
 
-std::optional<std::filesystem::path> resolve_module_path(
-    const std::filesystem::path& scripts_dir, std::string_view module_name) noexcept
+namespace {
+
+bool is_plain_directory(const std::filesystem::path& path) noexcept
+{
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    return !ec && !std::filesystem::is_symlink(status) &&
+           std::filesystem::is_directory(status);
+}
+
+// Resolves `module_name` under an already validated `<...>/lib` directory.
+std::optional<std::filesystem::path> resolve_module_in_lib(
+    const std::filesystem::path& lib_dir, std::string_view module_name) noexcept
 {
     try {
-        if (scripts_dir.empty() || !scripts_dir.is_absolute())
-            return std::nullopt;
         if (module_name.empty() || module_name.size() > max_module_name_bytes)
             return std::nullopt;
         if (module_name.find('\0') != std::string_view::npos ||
@@ -363,16 +372,7 @@ std::optional<std::filesystem::path> resolve_module_path(
         if (segments.empty())
             return std::nullopt;
 
-        const std::filesystem::path normalized_dir = normalize_dir_path(scripts_dir);
-
         std::error_code ec;
-        const auto root_status = std::filesystem::symlink_status(normalized_dir, ec);
-        if (ec || std::filesystem::is_symlink(root_status) ||
-            !std::filesystem::is_directory(root_status)) {
-            return std::nullopt;
-        }
-
-        const std::filesystem::path lib_dir = normalized_dir / "lib";
         const auto lib_status = std::filesystem::symlink_status(lib_dir, ec);
         if (ec || std::filesystem::is_symlink(lib_status) ||
             !std::filesystem::is_directory(lib_status)) {
@@ -412,6 +412,57 @@ std::optional<std::filesystem::path> resolve_module_path(
     } catch (...) {
         return std::nullopt;
     }
+}
+
+} // namespace
+
+std::optional<std::filesystem::path> resolve_module_path(
+    const std::filesystem::path& scripts_dir, std::string_view module_name) noexcept
+{
+    try {
+        if (scripts_dir.empty() || !scripts_dir.is_absolute())
+            return std::nullopt;
+        const std::filesystem::path normalized_dir = normalize_dir_path(scripts_dir);
+        if (!is_plain_directory(normalized_dir))
+            return std::nullopt;
+        return resolve_module_in_lib(normalized_dir / "lib", module_name);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<std::filesystem::path> resolve_package_module_path(
+    const std::filesystem::path& package_root, std::string_view module_name) noexcept
+{
+    try {
+        if (package_root.empty() || !package_root.is_absolute())
+            return std::nullopt;
+        const std::filesystem::path normalized = normalize_dir_path(package_root);
+        if (!is_plain_directory(normalized))
+            return std::nullopt;
+        const std::filesystem::path scripts_dir = normalized / "scripts";
+        if (!is_plain_directory(scripts_dir))
+            return std::nullopt;
+        return resolve_module_in_lib(scripts_dir / "lib", module_name);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+bool is_valid_package_id(std::string_view id) noexcept
+{
+    if (id.empty() || id.size() > 64u)
+        return false;
+    if (!is_ascii_alpha(id.front()) && !is_ascii_digit(id.front()))
+        return false;
+    for (char ch : id) {
+        if (!(is_ascii_alpha(ch) || is_ascii_digit(ch) || ch == '_' || ch == '-' || ch == '.'))
+            return false;
+    }
+    const std::string lower = to_lower_copy(id);
+    if (lower == "lib" || lower == "examples" || lower == ".data" || lower == ".disabled")
+        return false;
+    return !is_windows_reserved_name(id);
 }
 
 } // namespace vise::luau
