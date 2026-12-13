@@ -63,3 +63,40 @@ endif()
 
 add_test(NAME vise.core.object_spawn COMMAND vise_object_spawn_tests)
 set_tests_properties(vise.core.object_spawn PROPERTIES TIMEOUT 15)
+add_library(vise_mod_package_fixture SHARED
+    mod_package_fixture_plugin.cpp
+)
+target_link_libraries(vise_mod_package_fixture PRIVATE vise::sdk)
+set_target_properties(vise_mod_package_fixture PROPERTIES
+    PREFIX ""
+    SUFFIX ".asi"
+)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(vise_mod_package_fixture PRIVATE -Wl,--hash-style=both)
+endif()
+if(MSVC)
+    target_compile_options(vise_mod_package_fixture PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_mod_package_fixture PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/mod_package_test_config.hpp"
+    CONTENT "#pragma once\nconstexpr auto module_fixture = u8R\"vise($<TARGET_FILE:vise_mod_package_fixture>)vise\";\n")
+
+add_executable(vise_mod_package_tests
+    mod_package_tests.cpp
+)
+target_include_directories(vise_mod_package_tests PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
+)
+target_link_libraries(vise_mod_package_tests PRIVATE vise::offline_core)
+target_compile_features(vise_mod_package_tests PRIVATE cxx_std_20)
+add_dependencies(vise_mod_package_tests vise_mod_package_fixture)
+if(MSVC)
+    target_compile_options(vise_mod_package_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_mod_package_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_test(NAME vise.core.mod_package COMMAND vise_mod_package_tests)
+set_tests_properties(vise.core.mod_package PROPERTIES TIMEOUT 20)
