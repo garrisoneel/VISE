@@ -4778,6 +4778,22 @@ void Script::dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge
         run_ui_handler(hud_handlers_[i], bridge);
 }
 
+// Flat script names collide with package ids by filename. Windows compares filenames
+// without case, so shadowing must fold the key there; POSIX stays exact.
+std::u8string flat_shadow_key(std::u8string_view name)
+{
+#ifdef _WIN32
+    std::u8string folded(name);
+    for (char8_t& ch : folded) {
+        if (ch >= u8'A' && ch <= u8'Z')
+            ch = static_cast<char8_t>(ch - u8'A' + u8'a');
+    }
+    return folded;
+#else
+    return std::u8string(name);
+#endif
+}
+
 struct Runtime {
     struct StatsSnapshot {
         double uptime_ms = 0.0;
@@ -5037,7 +5053,10 @@ struct Runtime {
             if (entry.second.active && oversized.contains(entry.first))
                 ++kept_count;
         }
-        const bool keep_oversized = sources->size() + kept_count <= directory->max_scripts();
+        // Packages use slots from the same pool, so an oversized flat script may only keep
+        // running while flat and package slots still fit together.
+        const bool keep_oversized =
+            active_package_count() + sources->size() + kept_count <= limits.max_scripts;
         report_oversized(oversized, keep_oversized);
 
         for (auto& entry : watched) {
@@ -5059,8 +5078,8 @@ struct Runtime {
         ModuleVersions current;
         std::string buffer;
         for (const auto& [name, source] : *sources) {
-            if (shadowed_flat.contains(name)) {
-                if (shadowed_flat_logged.insert(name).second) {
+            if (shadowed_flat.contains(flat_shadow_key(name))) {
+                if (shadowed_flat_logged.insert(flat_shadow_key(name)).second) {
                     const auto stem_u8 = std::filesystem::path(name).stem().u8string();
                     const std::string stem(stem_u8.begin(), stem_u8.end());
                     host.log(VISE_LOG_WARN,
@@ -5114,6 +5133,18 @@ struct Runtime {
             }
             entry.pending_modules.clear();
 
+            // One flat script occupies one max_scripts slot, shared with package entries.
+            if (!entry.active && active_script_count() >= limits.max_scripts) {
+                if (flat_slot_reported.insert(flat_shadow_key(name)).second) {
+                    host.log(VISE_LOG_WARN,
+                             "Luau script '" + std::string(name.begin(), name.end()) +
+                                 "' not loaded: max_scripts = " +
+                                 std::to_string(limits.max_scripts) +
+                                 " is already in use by flat scripts and packages");
+                }
+                continue;
+            }
+
             std::string candidate_source = source;
             const std::string chunk = "@" + std::string(name.begin(), name.end());
             const auto stem_u8 = std::filesystem::path(name).stem().u8string();
@@ -5122,6 +5153,7 @@ struct Runtime {
             const bool rejected = !storage_path.has_value();
             if (replace(entry.active, source, chunk.c_str(), nullptr, std::move(storage_path),
                         rejected, &entry.rejected_modules)) {
+                flat_slot_reported.erase(flat_shadow_key(name));
                 entry.rejected_modules.clear();
                 entry.loaded_source = std::move(candidate_source);
                 entry.rejected_source.reset();
@@ -5135,9 +5167,24 @@ struct Runtime {
     // One flat script or one package entry occupies exactly one max_scripts slot.
     std::size_t active_script_count() const noexcept
     {
+        return active_flat_count() + active_package_count();
+    }
+
+    std::size_t active_flat_count() const noexcept
+    {
         std::size_t count = active ? 1u : 0u;
         for (const auto& entry : watched) {
-            if (entry.second.active)
+            if (!entry.second.package && entry.second.active)
+                ++count;
+        }
+        return count;
+    }
+
+    std::size_t active_package_count() const noexcept
+    {
+        std::size_t count = 0u;
+        for (const auto& entry : watched) {
+            if (entry.second.package && entry.second.active)
                 ++count;
         }
         return count;
@@ -5189,8 +5236,9 @@ struct Runtime {
             if (entry.second.package && entry.second.active && oversized.contains(entry.first))
                 ++kept_count;
         }
+        // Flat scripts use the same slot pool as package entries.
         const bool keep_oversized =
-            snapshot->scripts.size() + kept_count <= limits.max_scripts;
+            active_flat_count() + snapshot->scripts.size() + kept_count <= limits.max_scripts;
         report_package_oversized(oversized, keep_oversized);
 
         std::set<std::u8string> present;
@@ -5447,6 +5495,7 @@ struct Runtime {
     std::set<std::u8string> shadowed_flat;
     std::set<std::u8string> shadowed_flat_logged;
     std::set<std::u8string> package_slot_reported;
+    std::set<std::u8string> flat_slot_reported;
     // Oversized files already reported; the value is whether a running version was kept.
     std::map<std::u8string, bool> oversized_reported;
     std::map<std::u8string, bool> package_oversized_reported;
@@ -5949,6 +5998,8 @@ std::optional<std::filesystem::path> Script::audio_file(lua_State* vm, const cha
         }
         target = candidate;
     }
+    if (!target)
+        return std::nullopt;
     const std::string ext = lowercase_extension(*target);
     std::error_code ec;
     if ((ext != ".wav" && ext != ".opus") || !std::filesystem::is_regular_file(*target, ec) ||
@@ -7920,21 +7971,20 @@ int Script::gameui_picture_load(lua_State* vm)
         path = resolved_path.c_str();
     }
     if (const auto* package = self.package()) {
-        // The game's picture dictionary is global, so a package's default and explicit
-        // names live under its id: two packages may both ship "icon.png".
-        std::string base;
-        if (name != nullptr) {
-            base = name;
-        } else {
+        // The game's picture dictionary is global, so a package's default name lives
+        // under its id: two packages may both ship "icon.png". An explicit name is the
+        // caller's key for the dictionary and joaat lookup: pass it through unchanged.
+        if (name == nullptr) {
             const std::string_view resolved(path);
             const std::size_t slash = resolved.find_last_of("/\\");
             const std::string_view file =
                 slash == std::string_view::npos ? resolved : resolved.substr(slash + 1u);
             const std::size_t dot = file.rfind('.');
-            base.assign(file.substr(0u, dot == std::string_view::npos ? file.size() : dot));
+            prefixed_name = package->id + "/";
+            prefixed_name.append(
+                file.substr(0u, dot == std::string_view::npos ? file.size() : dot));
+            name = prefixed_name.c_str();
         }
-        prefixed_name = package->id + "/" + base;
-        name = prefixed_name.c_str();
     }
 
     uint64_t key = 0u;
@@ -9538,8 +9588,8 @@ VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
                 [raw](std::string_view line) { raw->host.log(VISE_LOG_WARN, line); });
             for (const auto& package : runtime->packages->packages()) {
                 const std::string flat = package.id + ".luau";
-                runtime->shadowed_flat.insert(std::u8string(
-                    reinterpret_cast<const char8_t*>(flat.data()), flat.size()));
+                runtime->shadowed_flat.insert(flat_shadow_key(std::u8string_view(
+                    reinterpret_cast<const char8_t*>(flat.data()), flat.size())));
             }
             if (!runtime->packages->packages().empty()) {
                 const std::u8string packages_u8 = packages_dir.u8string();

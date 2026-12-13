@@ -57,9 +57,10 @@ std::vector<PackageInfo> discover_packages(
     const std::filesystem::path& packages_dir,
     const std::function<void(std::string_view)>& log = {});
 
-// Resolves the part after `@/` (for example "assets/icon.png" or a module path) inside
-// the package root. Rejects absolute/rooted paths, NUL, `..`, empty segments, Windows
-// drive/UNC prefixes and symlinks along the path. The file must be a regular file.
+// Resolves an asset path after `@/` inside the package root. The first component must
+// be `assets` (for example "assets/icon.png"). Rejects absolute/rooted paths, NUL, `..`,
+// empty segments, Windows drive/UNC prefixes, symlinks/reparse points along the path and
+// any other top-level directory. The file must be a regular file.
 std::optional<std::filesystem::path> resolve_package_asset(
     const PackageInfo& package, std::string_view relative_path) noexcept;
 

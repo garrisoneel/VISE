@@ -35,7 +35,7 @@ bool is_plain_directory(const std::filesystem::path& path) noexcept
 {
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
-    return !ec && !std::filesystem::is_symlink(status) &&
+    return !ec && !vise::mod_package::is_link_or_reparse_point(path) &&
            std::filesystem::is_directory(status);
 }
 
@@ -43,7 +43,7 @@ bool is_plain_file(const std::filesystem::path& path) noexcept
 {
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
-    return !ec && !std::filesystem::is_symlink(status) &&
+    return !ec && !vise::mod_package::is_link_or_reparse_point(path) &&
            std::filesystem::is_regular_file(status);
 }
 
@@ -182,7 +182,7 @@ bool package_within_caps(const std::filesystem::path& root, std::string& error)
             error = "a package entry cannot be read";
             return false;
         }
-        if (std::filesystem::is_symlink(status)) {
+        if (vise::mod_package::is_link_or_reparse_point(it->path())) {
             if (std::filesystem::is_directory(it->status(ec)) && !ec)
                 it.disable_recursion_pending();
             continue;
@@ -315,8 +315,10 @@ std::optional<std::filesystem::path> resolve_package_asset(
             return std::nullopt;
         }
         std::vector<std::string_view> segments;
-        if (!split_relative_segments(relative_path, segments))
+        if (!split_relative_segments(relative_path, segments) ||
+            segments.front() != "assets") {
             return std::nullopt;
+        }
         std::filesystem::path target;
         if (!plain_contained_file(package.root, segments, target) ||
             !contained_under(package.root, target)) {
@@ -381,7 +383,7 @@ std::optional<PackageSnapshot> PackageWatch::read_snapshot()
                 const auto status = it->symlink_status(ec);
                 if (ec)
                     break;
-                if (std::filesystem::is_symlink(status)) {
+                if (vise::mod_package::is_link_or_reparse_point(it->path())) {
                     if (std::filesystem::is_directory(it->status(ec)) && !ec)
                         it.disable_recursion_pending();
                     continue;
