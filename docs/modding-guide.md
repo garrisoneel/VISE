@@ -202,6 +202,51 @@ The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `c
 
 ---
 
+### One-Folder Packages (`packages/<id>/`)
+
+A mod can also be one self-contained directory under `packages/`, beside the flat `scripts/` tree. The runtime discovers it only when the folder contains `vise.mod.json`; without the manifest the folder is ignored.
+
+```text
+packages/vise_trailer/
+  vise.mod.json
+  scripts/main.luau          # the one entry script that runs
+  scripts/lib/core.luau      # package-local modules
+  assets/icon.png            # package assets
+  plugins/vise-trailer-cash.asi   # declared native files only
+```
+
+```json
+{
+  "schema": "vise.mod.v1",
+  "id": "vise_trailer",
+  "name": "Trailer Hoes",
+  "version": "0.4.4",
+  "entry": "scripts/main.luau",
+  "plugins": ["plugins/vise-trailer-cash.asi"],
+  "load_order": 0
+}
+```
+
+- `schema`, `id`, and `entry` are required. `id` must equal the folder name and match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; it may not be `lib`, `examples`, `.data`, `.disabled`, or a Windows reserved device name. `name` defaults to `id`; `version` is free-form.
+- `entry` is a relative `.luau` file inside the package. It is the only script that loads; every other `.luau` in the package is a module.
+- `plugins` lists relative `.asi`/`.so` files inside the package. Only listed files load, and bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, `lib*.so`) are rejected. A package may not replace a bridge or `xinput1_4.dll`.
+- `load_order` (integer, default `0`) orders packages among themselves only. Flat `plugins/*.asi` still load first; package natives then load by `(load_order, id, path)`, and package Luau entries load after flat scripts.
+
+Inside a package entry:
+
+- `require("@/core")` resolves `<package>/scripts/lib/core.luau`; bare `require("name")` still resolves the shared `scripts/lib`. A package-local module may not shadow a shared VISE library name; `@/` is the only package-local form.
+- `vise.mod` is a read-only `{ id, name, version, entry }` table, absent for flat scripts.
+- `vise.storage` writes `<scripts_dir>/.data/<id>.json`, never the entry stem. Keep old data by naming the folder after the old script stem.
+- `"@/assets/icon.png"` resolves inside the package for `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font`, and `vise.audio.play*`. Picture names are prefixed with the package id, so two packages may both ship `assets/icon.png`.
+
+Reload and lifecycle: the entry plus all `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot and last-good rules as flat scripts; assets are never re-read by the poll. Discovery runs once per watch session, so adding, removing, or enabling a package folder takes a restart. One package consumes one `max_scripts` slot and is capped at 256 files / 32 MiB; a bad or over-cap package is skipped with one log line.
+
+Disable a package by renaming the folder to `packages/.disabled/<id>/`; do not move its files individually. The runtime loads the active copy and logs the disabled copy as shadowed if both exist.
+
+**Trust:** a package is executable content. Its declared `plugins` load as native code through the same boundary as any `plugins/*.asi`, and VISE has no signature or per-plugin prompt today. Install packages only from sources you trust, read `vise.mod.json -> plugins` first, and treat a non-empty list as a native install. See [`launcher-integration.md`](launcher-integration.md) for the launcher-side contract.
+
+---
+
 ## 2. Building a Native `.asi` / `.so` Mod (C++20 & C11)
 
 Native plugins communicate with VISE strictly through the versioned C ABI (`sdk/include/vise.h`, currently **ABI 1.1**, strictly backward compatible with ABI 1.0 plugins). No C++ runtime objects, STL types, or exceptions cross the module boundary.
