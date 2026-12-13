@@ -62,14 +62,19 @@ public:
 
     PluginLoadDiagnostic load_plugin(
         const std::filesystem::path& path,
-        const std::vector<std::filesystem::path>& dependency_dirs = {});
+        const std::vector<std::filesystem::path>& dependency_dirs = {},
+        bool use_shadow = true);
     DirectoryLoadReport load_directory(
         const std::filesystem::path& directory,
         const std::vector<ExcludedPlugin>& exclusions = {});
     // Loads the native files declared by active packages, after the flat
     // directory scan, ordered by (load_order, package id, relative path).
     // `runner_root` and each package plugin directory are dependency-search
-    // roots for the module.
+    // roots for the module. Package natives always load in place: the manager
+    // never creates a shadow copy inside a package (packages are read-only),
+    // so package natives are not watched and reload stays restart-scoped.
+    // A missing declared file is skipped with one rejection rather than
+    // failing the package.
     PackageLoadReport load_package_plugins(const mod_package::PackageScan& scan,
                                            const std::filesystem::path& runner_root);
     PluginLoadDiagnostic reload_plugin(const std::filesystem::path& name_or_path);
