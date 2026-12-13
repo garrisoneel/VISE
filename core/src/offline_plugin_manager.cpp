@@ -357,7 +357,7 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
 
 PluginLoadDiagnostic PluginManager::load_plugin(
     const std::filesystem::path& path,
-    const std::vector<std::filesystem::path>& dependency_dirs)
+    const std::vector<std::filesystem::path>& dependency_dirs, bool use_shadow)
 {
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
@@ -383,7 +383,7 @@ PluginLoadDiagnostic PluginManager::load_plugin(
     if (plugin->generation)
         return error(path, PluginLoadError::init_failed, VISE_ERR_ALREADY_REGISTERED, "already loaded");
 
-    const bool shadow = shadow_copy_ && !plugin->protected_bridge;
+    const bool shadow = use_shadow && shadow_copy_ && !plugin->protected_bridge;
     const auto stamp = shadow ? file_stamp(normalized) : std::nullopt;
     auto result = load(*plugin, shadow, true, stamp);
     if (watch_ && stamp && !result.plain) {
@@ -430,12 +430,50 @@ PackageLoadReport PluginManager::load_package_plugins(
     const std::filesystem::path& runner_root)
 {
     PackageLoadReport report{};
+    // Declared native filenames are globally unique across packages. The first
+    // package in (load_order, id, relative path) order wins; a later duplicate
+    // is logged and skipped instead of being loaded twice.
+    std::vector<std::pair<std::string, std::string>> claimed_filenames;
     for (const auto& ref : mod_package::package_plugin_load_list(scan)) {
         const auto filename = plugin_display_name(ref.path);
         if (mod_package::is_bridge_plugin_name(filename)) {
             auto diagnostic = error(ref.path, PluginLoadError::invalid_metadata,
                                     VISE_ERR_NOT_SUPPORTED,
                                     "bridge plugins load only from the flat plugins directory");
+            diagnostic.message = "package '" + ref.package_id + "' plugin '" +
+                                 ref.relative_path + "': " + diagnostic.message;
+            report.rejected.push_back(std::move(diagnostic));
+            continue;
+        }
+
+        const auto clash = std::find_if(
+            claimed_filenames.begin(), claimed_filenames.end(),
+            [&filename](const std::pair<std::string, std::string>& item) {
+                return mod_package::same_plugin_filename(item.first, filename);
+            });
+        if (clash != claimed_filenames.end()) {
+            auto diagnostic = error(ref.path, PluginLoadError::module_load_failed,
+                                    VISE_ERR_ALREADY_REGISTERED,
+                                    "another package already declares this filename");
+            diagnostic.message = "package '" + ref.package_id + "' plugin '" +
+                                 ref.relative_path + "': skipped: filename '" + filename +
+                                 "' is already declared by package '" + clash->second + "'";
+            report.rejected.push_back(std::move(diagnostic));
+            continue;
+        }
+        claimed_filenames.emplace_back(filename, ref.package_id);
+
+        std::error_code existence_ec;
+        const auto status = std::filesystem::symlink_status(ref.path, existence_ec);
+        const bool missing = existence_ec == std::errc::no_such_file_or_directory ||
+                             (!existence_ec &&
+                              status.type() == std::filesystem::file_type::not_found);
+        if (missing) {
+            // Packages may ship optional natives; the entry and the rest of the
+            // package stay loadable.
+            auto diagnostic = error(ref.path, PluginLoadError::module_load_failed,
+                                    VISE_ERR_NOT_FOUND,
+                                    "declared native file is missing; skipped");
             diagnostic.message = "package '" + ref.package_id + "' plugin '" +
                                  ref.relative_path + "': " + diagnostic.message;
             report.rejected.push_back(std::move(diagnostic));
@@ -452,7 +490,10 @@ PackageLoadReport PluginManager::load_package_plugins(
             dependency_dirs.push_back(package_plugins_dir);
         }
 
-        auto result = load_plugin(ref.path, dependency_dirs);
+        // Package directories are read-only: never shadow into
+        // `packages/<id>/plugins/.vise-hot`. Loading in place keeps the
+        // package untouched and makes package natives restart-scoped.
+        auto result = load_plugin(ref.path, dependency_dirs, false);
         if (result.plain) {
             report.plain.push_back(ref.package_id + "/" + ref.relative_path);
         } else if (result.status == VISE_OK) {

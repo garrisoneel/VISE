@@ -224,7 +224,7 @@ void test_id_rules()
 
     const char* invalid[] = {"", "-a", ".a", "a b", "a/b", "a\\b", "lib", "LIB", "examples",
                              ".data", ".disabled", "con", "CON", "con.txt", "nul", "com1",
-                             "LPT9"};
+                             "LPT9", "a.", "x..", "a..b", "vise.trailer."};
     for (const char* id : invalid) {
         std::string reason;
         if (mp::valid_package_id(id, &reason)) {
@@ -327,35 +327,41 @@ void test_discovery()
 #endif
 
     const auto scan = mp::scan_packages(packages);
-    CHECK(scan.active.size() == 2u);
-    if (scan.active.size() == 2u) {
+    CHECK(scan.active.size() == 3u);
+    if (scan.active.size() == 3u) {
         CHECK(scan.active[0].id == "vise_beta");
         CHECK(scan.active[0].manifest.load_order == -1);
-        CHECK(scan.active[1].id == "vise_alpha");
+        CHECK(scan.active[1].id == "vise_missing_plugin");
+        CHECK(scan.active[2].id == "vise_alpha");
     }
     CHECK(scan.disabled.size() == 1u);
     if (scan.disabled.size() == 1u) {
         CHECK(scan.disabled[0].id == "vise_gamma");
         CHECK(scan.disabled[0].disabled);
     }
-    CHECK(scan.invalid.size() == 4u);
+    CHECK(scan.invalid.size() == 3u);
     bool saw_stale = false;
     for (const auto& entry : scan.invalid) {
         if (entry.id == "vise_alpha" && entry.disabled)
             saw_stale = entry.error.find("shadowed") != std::string::npos;
     }
     CHECK(saw_stale);
+    CHECK(scan.root_error.empty());
 #ifndef _WIN32
     CHECK(made_link);
     if (made_link)
         CHECK(scan.skipped_links.size() == 1u);
 #endif
 
+    // A declared native that is absent keeps the package valid; native loading
+    // logs one warning and skips it.
     const auto active_plugins = mp::package_plugin_load_list(scan);
-    CHECK(active_plugins.size() == 1u);
-    if (active_plugins.size() == 1u) {
-        CHECK(active_plugins[0].package_id == "vise_alpha");
-        CHECK(active_plugins[0].relative_path == "plugins/alpha.asi");
+    CHECK(active_plugins.size() == 2u);
+    if (active_plugins.size() == 2u) {
+        CHECK(active_plugins[0].package_id == "vise_missing_plugin");
+        CHECK(active_plugins[0].relative_path == "plugins/none.asi");
+        CHECK(active_plugins[1].package_id == "vise_alpha");
+        CHECK(active_plugins[1].relative_path == "plugins/alpha.asi");
     }
 
     // An empty or missing packages root is not an error.
@@ -385,6 +391,99 @@ void test_entry_symlink_escape()
     const auto result = mp::load_package_manifest(root);
     CHECK(!result.valid);
     CHECK(result.issue == mp::ManifestIssue::invalid_entry);
+#endif
+}
+
+void test_packages_root_link_rejected()
+{
+#ifndef _WIN32
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-mod-package-rootlink"));
+    const auto outside = temp.path() / "elsewhere";
+    CHECK(make_package(outside / "vise_hidden", "vise_hidden", "main.luau", {}, 0));
+    const auto packages = temp.path() / "packages";
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(outside, packages, ec);
+    CHECK(!ec);
+
+    const auto scan = mp::scan_packages(packages);
+    CHECK(scan.active.empty());
+    CHECK(scan.disabled.empty());
+    CHECK(scan.invalid.empty());
+    CHECK(scan.skipped_links.empty());
+    CHECK(!scan.root_error.empty());
+    CHECK(scan.root_error.find("not followed") != std::string::npos);
+#endif
+}
+
+void test_manifest_bom_and_trailing_root_separator()
+{
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-mod-package-bom"));
+    const auto packages = temp.path() / "packages";
+    const auto root = packages / "vise_bom";
+
+    std::string json = "\xEF\xBB\xBF";
+    json += plugin_json("vise_bom", "main.luau", {});
+    CHECK(write_file(root / mp::manifest_filename, json));
+    CHECK(write_file(root / "main.luau", "-- fixture\n"));
+
+    const auto loaded = mp::load_package_manifest(root);
+    CHECK(loaded.valid);
+    CHECK(loaded.manifest.id == "vise_bom");
+
+    // The documented `packages/<id>/` form must not turn into id_mismatch.
+    const auto with_separator = std::filesystem::path(utf8(root) + "/");
+    CHECK(with_separator.filename().empty());
+    const auto trailing = mp::load_package_manifest(with_separator);
+    CHECK(trailing.valid);
+    CHECK(trailing.manifest.id == "vise_bom");
+}
+
+void test_package_caps_are_shared()
+{
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-mod-package-caps"));
+    const auto packages = temp.path() / "packages";
+    const auto root = packages / "vise_big";
+    CHECK(make_package(root, "vise_big", "main.luau", {}));
+    for (int i = 0; i < 258; ++i) {
+        CHECK(write_file(root / "assets" / ("f" + std::to_string(i) + ".bin"), "x"));
+    }
+
+    const auto loaded = mp::load_package_manifest(root);
+    CHECK(!loaded.valid);
+    CHECK(loaded.issue == mp::ManifestIssue::package_too_large);
+    CHECK(loaded.detail.find("256") != std::string::npos);
+
+    const auto scan = mp::scan_packages(packages);
+    CHECK(scan.active.empty());
+    CHECK(scan.invalid.size() == 1u);
+    if (scan.invalid.size() == 1u) {
+        CHECK(scan.invalid[0].id == "vise_big");
+        CHECK(scan.invalid[0].error.find("256") != std::string::npos);
+    }
+}
+
+void test_declared_plugin_escape_rejected()
+{
+#ifndef _WIN32
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-mod-package-plugin-escape"));
+    const auto packages = temp.path() / "packages";
+    const auto root = packages / "vise_plugin_escape";
+    CHECK(write_file(root / mp::manifest_filename,
+                     plugin_json("vise_plugin_escape", "main.luau", {"plugins/evil.asi"})));
+    CHECK(write_file(root / "main.luau", "-- fixture\n"));
+    const auto outside = temp.path() / "outside";
+    CHECK(write_file(outside / "evil.asi", "not a real plugin"));
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(outside, root / "plugins", ec);
+    CHECK(!ec);
+
+    const auto loaded = mp::load_package_manifest(root);
+    CHECK(!loaded.valid);
+    CHECK(loaded.issue == mp::ManifestIssue::invalid_plugin);
 #endif
 }
 
@@ -541,6 +640,94 @@ void test_manager_flat_exclusion_and_package_load()
     }
 }
 
+void test_manager_skips_missing_declared_plugin()
+{
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-mod-package-optional-plugin"));
+    const auto runner = temp.path() / "runner";
+    const auto packages = runner / "packages";
+    const auto root = packages / "vise_optional";
+
+    CHECK(write_file(root / mp::manifest_filename,
+                     plugin_json("vise_optional", "main.luau",
+                                 {"plugins/present.asi", "plugins/absent.asi"})));
+    CHECK(write_file(root / "main.luau", "-- fixture\n"));
+    CHECK(write_file(root / "plugins" / "present.asi", ""));
+    std::error_code ec;
+    CHECK(std::filesystem::copy_file(std::filesystem::path(module_fixture),
+                                     root / "plugins" / "present.asi",
+                                     std::filesystem::copy_options::overwrite_existing, ec) &&
+          !ec);
+
+    const auto scan = mp::scan_packages(packages);
+    CHECK(scan.active.size() == 1u);
+    CHECK(scan.invalid.empty());
+
+    auto log_sink = [](void*, vise_log_level_t, vise_str_view_t) noexcept {};
+    Core core(log_sink, nullptr);
+    PluginManager manager(core);
+    const auto report = manager.load_package_plugins(scan, runner);
+    CHECK(report.loaded == 1u);
+    CHECK(report.failures.empty());
+    CHECK(report.rejected.size() == 1u);
+    if (report.rejected.size() == 1u) {
+        CHECK(report.rejected[0].status == VISE_ERR_NOT_FOUND);
+        CHECK(report.rejected[0].message.find("absent.asi") != std::string::npos);
+        CHECK(report.rejected[0].message.find("missing") != std::string::npos);
+    }
+    CHECK(manager.loaded_count() == 1u);
+}
+
+void test_manager_dedupes_package_plugins_and_never_shadows()
+{
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-mod-package-duplicates"));
+    const auto runner = temp.path() / "runner";
+    const auto packages = runner / "packages";
+    std::error_code ec;
+    std::filesystem::create_directories(runner / "plugins", ec);
+
+    const auto make_duplicate = [&](const char* id, int load_order) {
+        const auto root = packages / id;
+        if (!write_file(root / mp::manifest_filename,
+                        plugin_json(id, "main.luau", {"plugins/dup.asi"}, load_order))) {
+            return false;
+        }
+        if (!write_file(root / "main.luau", "-- fixture\n"))
+            return false;
+        if (!write_file(root / "plugins" / "dup.asi", ""))
+            return false;
+        std::error_code copy_ec;
+        return std::filesystem::copy_file(std::filesystem::path(module_fixture),
+                                          root / "plugins" / "dup.asi",
+                                          std::filesystem::copy_options::overwrite_existing,
+                                          copy_ec) &&
+               !copy_ec;
+    };
+    CHECK(make_duplicate("aa_dup", 0));
+    CHECK(make_duplicate("bb_dup", 1));
+
+    const auto scan = mp::scan_packages(packages);
+    CHECK(scan.active.size() == 2u);
+
+    auto log_sink = [](void*, vise_log_level_t, vise_str_view_t) noexcept {};
+    Core core(log_sink, nullptr);
+    // watch/shadow enabled: package natives still must not create .vise-hot
+    // inside a package directory.
+    PluginManager manager(core, {.watch = true, .extension = u8".asi"});
+    const auto report = manager.load_package_plugins(scan, runner);
+    CHECK(report.loaded == 1u);
+    CHECK(report.failures.empty());
+    CHECK(report.rejected.size() == 1u);
+    if (report.rejected.size() == 1u) {
+        CHECK(report.rejected[0].message.find("already declared by package") != std::string::npos);
+        CHECK(report.rejected[0].message.find("bb_dup") != std::string::npos);
+    }
+    CHECK(manager.loaded_count() == 1u);
+    CHECK(!std::filesystem::exists(packages / "aa_dup" / "plugins" / ".vise-hot"));
+    CHECK(!std::filesystem::exists(packages / "bb_dup" / "plugins" / ".vise-hot"));
+}
+
 void test_manager_rejects_nested_bridge()
 {
     ScopedTempDir temp;
@@ -580,9 +767,15 @@ int main()
     test_bridge_rejection_in_manifest();
     test_discovery();
     test_entry_symlink_escape();
+    test_packages_root_link_rejected();
+    test_manifest_bom_and_trailing_root_separator();
+    test_package_caps_are_shared();
+    test_declared_plugin_escape_rejected();
     test_plugin_ordering();
     test_package_asset_paths();
     test_manager_flat_exclusion_and_package_load();
+    test_manager_skips_missing_declared_plugin();
+    test_manager_dedupes_package_plugins_and_never_shadows();
     test_manager_rejects_nested_bridge();
 
     if (g_failures != 0) {

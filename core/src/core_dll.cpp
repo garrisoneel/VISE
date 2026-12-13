@@ -5210,6 +5210,8 @@ private:
             const std::filesystem::path packages_dir =
                 root_path / utf8_to_path(vise::mod_package::packages_directory_name);
             const auto package_scan = vise::mod_package::scan_packages(packages_dir);
+            if (!package_scan.root_error.empty())
+                log(VISE_LOG_WARN, package_scan.root_error);
             for (const auto& link : package_scan.skipped_links) {
                 log(VISE_LOG_WARN,
                     "package path skipped (symbolic link or reparse point): '" +
