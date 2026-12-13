@@ -40,6 +40,7 @@ add_library(vise_luau_plugin SHARED
     src/directory_watch.cpp
     src/guarded_read.cpp
     src/luau_config.cpp
+    src/package_watch.cpp
     src/opus_audio.cpp
     src/spatial_audio.cpp
     src/storage.cpp
@@ -82,6 +83,7 @@ if(VISE_BUILD_LUAU_TESTS AND BUILD_TESTING AND TARGET vise_offline_core)
 constexpr auto luau_plugin_path = u8R"vise($<TARGET_FILE:vise_luau_plugin>)vise";
 constexpr auto luau_test_temp_base = u8R"vise(@CMAKE_CURRENT_BINARY_DIR@/test-tmp/$<CONFIG>)vise";
 constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/examples)vise";
+constexpr auto luau_fixtures_dir = u8R"vise(@PROJECT_SOURCE_DIR@/plugins/luau/tests/fixtures)vise";
 ]=])
     if(WIN32)
         # A stand-in xinput1_4.dll the tests load by full path to drive vise.input.pad_*.
@@ -136,6 +138,7 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         src/directory_watch.cpp
         src/guarded_read.cpp
         src/luau_config.cpp
+        src/package_watch.cpp
         src/opus_audio.cpp
         src/storage.cpp
         src/input_keys.cpp
@@ -167,7 +170,7 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         target_compile_options(vise_luau_ecosystem_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    foreach(_eco_scenario IN ITEMS unit events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus audio_spatial game_ui_map_points game_ui_labels error_messages phone_canvas phone_contacts phone_home_apps phone_call_screen ui_kit gameui_atlas modder_dx game_ui_map)
+    foreach(_eco_scenario IN ITEMS unit events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch packages unload audio_opus audio_spatial game_ui_map_points game_ui_labels error_messages phone_canvas phone_contacts phone_home_apps phone_call_screen ui_kit gameui_atlas modder_dx game_ui_map)
         add_test(
             NAME vise.offline.luau_ecosystem_${_eco_scenario}
             COMMAND vise_luau_ecosystem_tests ${_eco_scenario}

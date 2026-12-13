@@ -113,6 +113,60 @@ reloaded: ...; its last working version keeps running`). The one exception is
 a directory at its `max_scripts` limit: there the kept version is retired so
 a loadable file can have its slot (`Luau script unloaded: ...`).
 
+### One-folder packages
+
+Beside the watched `scripts/` directory, a package root is
+`<scripts_dir>/../packages/`. A folder is a package only when it contains
+`vise.mod.json`; `packages/.disabled/<id>/` is never discovered.
+
+```text
+packages/vise_trailer/
+  vise.mod.json
+  scripts/main.luau          # the one entry script
+  scripts/lib/core.luau      # modules, not separate scripts
+  assets/icon.png
+```
+
+```json
+{
+  "schema": "vise.mod.v1",
+  "id": "vise_trailer",
+  "name": "Trailer Hoes",
+  "version": "0.4.4",
+  "entry": "scripts/main.luau",
+  "load_order": 0
+}
+```
+
+`id` must equal the folder name and match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`;
+`entry` defaults to `scripts/main.luau` and must stay inside the package.
+Packages load after flat `scripts/*.luau`, sorted by `(load_order, id)`. One
+package occupies one `max_scripts` slot; over the limit it is skipped with a
+warning. A flat `<id>.luau` that collides with a package id is not loaded and
+the package wins (one warning names the loser).
+
+Inside a package entry:
+
+- `require("@/core")` resolves `<package>/scripts/lib/core.luau`;
+  `require("name")` still resolves the shared `scripts/lib`.
+- `vise.mod` is a read-only table `{ id, name, version, entry }`.
+- `vise.storage` is `<scripts_dir>/.data/<id>.json`, never the entry stem.
+- `"@/assets/icon.png"` resolves inside the package for `vise.gameui.picture_load`,
+  `vise.ui.draw_image`, `vise.ui.load_font` and `vise.audio.play*`. The plugin
+  passes the resolved absolute path and prefixes picture names with the package
+  id, so two packages may both ship `assets/icon.png`.
+
+Hot reload watches the entry plus every `scripts/lib/**/*.luau` file with the
+same 250 ms two-snapshot and last-good rules as flat scripts. Any module edit
+reloads the entry; assets are never read by the poll. Discovery runs once when
+`vise_luau_watch_directory` is called, so adding or removing a package folder
+needs a new watch session.
+
+Core-side picture and overlay lookups currently confine assets to
+`scripts_dir`; package files resolve and are passed as absolute paths, and the
+core merge that widens the asset root is still to come. Audio validation is
+entirely plugin-side and already accepts package paths.
+
 For custom script menus and always-on HUD overlays, an overlay-capable host can
 bind a size-tagged `vise_luau_ui_bridge_v1` function table via
 `vise_luau_set_ui_bridge` (pass `NULL` to detach) and call
@@ -123,6 +177,8 @@ ticks and UI dispatches internally.
 ### Luau script API and limits
 
 - `vise.log(message)` writes to the host console.
+- `vise.mod` is the read-only package identity (`{ id, name, version, entry }`);
+  it is absent for flat scripts.
 - `vise.on_tick(function(dt_seconds) ... end)` registers a handler during
   initialization. The host starts ready handlers in registration order.
 - `vise.wait(ms)` and `WAIT(ms)` pause the running handler for 0 to 60,000
