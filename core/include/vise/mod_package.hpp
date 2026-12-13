@@ -165,7 +165,16 @@ inline bool ends_with_ignore_ascii_case(std::string_view text, std::string_view 
 inline std::string path_to_utf8(const std::filesystem::path& path)
 {
     const auto utf8 = path.u8string();
-    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+    std::string text(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+#ifdef _WIN32
+    // Manifest/package paths are compared and logged as '/'-separated UTF-8.
+    // std::filesystem returns native '\\' separators on Windows.
+    for (char& ch : text) {
+        if (ch == '\\')
+            ch = '/';
+    }
+#endif
+    return text;
 }
 
 inline std::filesystem::path path_from_utf8(std::string_view text)
