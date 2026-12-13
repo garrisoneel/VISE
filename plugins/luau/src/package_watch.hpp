@@ -25,11 +25,7 @@ namespace vise::luau {
 // `packages/.disabled/<id>/` is never discovered. Manifest parsing and package
 // discovery come from the shared `vise::mod_package` contract in
 // <vise/mod_package.hpp>; the adapters below map its scan entries into
-// `PackageInfo` and add the Luau-only package file/byte caps.
-
-inline constexpr std::size_t max_package_files = 256u;
-inline constexpr std::uintmax_t max_package_bytes = 32ull * 1024ull * 1024ull;
-inline constexpr std::size_t max_package_scan_entries = 1024u;
+// `PackageInfo` and re-use its per-package file/byte caps for hot changes.
 
 struct PackageInfo {
     std::string id;
@@ -38,7 +34,6 @@ struct PackageInfo {
     std::string entry; // normalized, relative to the package root ("scripts/main.luau")
     int load_order = 0;
     std::filesystem::path root;
-    std::filesystem::path entry_path;
 
     bool operator==(const PackageInfo&) const = default;
 };
@@ -79,6 +74,9 @@ struct PackageSnapshot {
     std::vector<PackageScriptSource> scripts;
     // Entry identities (`<id>/<entry>`) whose entry file is over max_source_bytes.
     std::set<std::u8string> oversized;
+    // False when a module walk stopped at the entry limit or on an iterator
+    // error. Such a snapshot is never published as a new version.
+    bool complete = true;
 
     bool operator==(const PackageSnapshot&) const = default;
 };
@@ -112,14 +110,26 @@ public:
 private:
     std::optional<PackageSnapshot> read_snapshot();
 
+    struct CapRejection {
+        std::string source;
+        ModuleVersions modules;
+        // Re-check an unchanged rejection occasionally: deleting unrelated
+        // files can bring the package back within the caps.
+        std::uint64_t checks = 0u;
+    };
+
     std::filesystem::path directory_;
     std::size_t max_source_bytes_ = default_max_source_bytes;
     Log log_;
     std::vector<PackageInfo> packages_;
     std::optional<PackageSnapshot> observed_;
+    // Hot changes that grew a package past the shared caps; the last good
+    // version keeps running until the package returns within the limits.
+    std::map<std::u8string, CapRejection> cap_rejected_;
     double until_poll_ = 0;
     bool pending_ = false;
     bool unavailable_ = false;
+    bool incomplete_reported_ = false;
 };
 
 } // namespace vise::luau

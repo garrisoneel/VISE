@@ -269,6 +269,43 @@ void test_entry_and_plugin_paths()
     }
     CHECK(mp::valid_relative_file("plugins/a.asi", ".asi"));
     CHECK(mp::valid_relative_file("plugins/a.so", ".so"));
+
+    // Manifest strings become paths. Invalid UTF-8 must be rejected before a
+    // Windows path constructor can throw on it.
+    const std::string invalid_byte = std::string("scripts/") + static_cast<char>(0xFF) + ".luau";
+    CHECK(!mp::valid_entry_path(invalid_byte));
+    CHECK(!mp::valid_relative_file(invalid_byte, ".luau"));
+    const std::string truncated = std::string("scripts/") + static_cast<char>(0xE2) + ".luau";
+    CHECK(!mp::valid_entry_path(truncated));
+    CHECK(mp::valid_entry_path("scripts/h\xC3\xA9llo.luau"));
+
+    const std::string bad_entry_json =
+        std::string(R"({"schema":"vise.mod.v1","id":"pkg","entry":"scripts/)") +
+        static_cast<char>(0xFF) + R"(.luau"})";
+    const auto bad_entry = mp::parse_manifest(bad_entry_json);
+    CHECK(!bad_entry.valid);
+    CHECK(bad_entry.issue == mp::ManifestIssue::invalid_entry);
+
+    const std::string bad_plugin_json =
+        std::string(R"({"schema":"vise.mod.v1","id":"pkg","entry":"main.luau","plugins":["plugins/)") +
+        static_cast<char>(0x80) + R"(.asi"]})";
+    const auto bad_plugin = mp::parse_manifest(bad_plugin_json);
+    CHECK(!bad_plugin.valid);
+    CHECK(bad_plugin.issue == mp::ManifestIssue::invalid_plugin);
+}
+
+void test_packages_root_for_scripts()
+{
+    const std::filesystem::path runner("/runner");
+    CHECK(mp::packages_root_for_scripts(runner, "scripts") == runner / "packages");
+    CHECK(mp::packages_root_for_scripts(runner, "custom/scripts") ==
+          runner / "custom" / "packages");
+    CHECK(mp::packages_root_for_scripts(runner, "custom/scripts/") ==
+          runner / "custom" / "packages");
+    CHECK(mp::packages_root_for_scripts(runner, "./scripts") == runner / "packages");
+    // The Luau adapter passes the already-absolute scripts directory.
+    CHECK(mp::packages_root_for_scripts({}, "/runner/custom/scripts") ==
+          std::filesystem::path("/runner/custom/packages"));
 }
 
 void test_bridge_rejection_in_manifest()
@@ -637,7 +674,48 @@ void test_manager_flat_exclusion_and_package_load()
         const std::vector<std::string> expected{"01-flat.asi", "10-package.asi", "dup.asi"};
         CHECK(manager.loaded_names() == expected);
         CHECK(manager.counts().loaded == 3u);
+        // Only the flat plugin is reloadable; package natives are restart-scoped.
+        CHECK(manager.counts().reloadable == 1u);
+        const auto refused = manager.reload_plugin(package_root / "plugins" / "10-package.asi");
+        CHECK(refused.status == VISE_ERR_NOT_SUPPORTED);
+        CHECK(refused.message.find("restart-scoped") != std::string::npos);
+        CHECK(!std::filesystem::exists(package_root / "plugins" / ".vise-hot"));
+        CHECK(manager.loaded_names() == expected);
     }
+}
+
+void test_manager_watch_keeps_exclusions()
+{
+    ScopedTempDir temp;
+    CHECK(temp.create("vise-mod-package-watch-exclusion"));
+    const auto runner = temp.path() / "runner";
+    const auto plugins = runner / "plugins";
+    std::error_code ec;
+    std::filesystem::create_directories(plugins, ec);
+    CHECK(!ec);
+    for (const char* name : {"dup.asi", "solo.asi"}) {
+        CHECK(std::filesystem::copy_file(std::filesystem::path(module_fixture), plugins / name,
+                                         std::filesystem::copy_options::overwrite_existing, ec) &&
+              !ec);
+    }
+
+    auto log_sink = [](void*, vise_log_level_t, vise_str_view_t) noexcept {};
+    Core core(log_sink, nullptr);
+    PluginManager manager(core, {.watch = true, .extension = u8".asi"});
+    const std::vector<PluginManager::ExcludedPlugin> exclusions{
+        {"dup.asi", "package 'dup' provides this plugin"}};
+    const auto report = manager.load_directory(plugins, exclusions);
+    CHECK(report.loaded == 1u);
+    CHECK(report.excluded.size() == 1u);
+
+    // The watcher must keep honoring the startup exclusion set, not admit the
+    // flat copy after the settle window.
+    const auto start = PluginManager::Clock::now();
+    manager.poll(start);
+    manager.poll(start + std::chrono::milliseconds(500));
+    manager.poll(start + std::chrono::milliseconds(1000));
+    const std::vector<std::string> expected{"solo.asi"};
+    CHECK(manager.loaded_names() == expected);
 }
 
 void test_manager_skips_missing_declared_plugin()
@@ -764,6 +842,7 @@ int main()
     test_parse_errors();
     test_id_rules();
     test_entry_and_plugin_paths();
+    test_packages_root_for_scripts();
     test_bridge_rejection_in_manifest();
     test_discovery();
     test_entry_symlink_escape();
@@ -774,6 +853,7 @@ int main()
     test_plugin_ordering();
     test_package_asset_paths();
     test_manager_flat_exclusion_and_package_load();
+    test_manager_watch_keeps_exclusions();
     test_manager_skips_missing_declared_plugin();
     test_manager_dedupes_package_plugins_and_never_shadows();
     test_manager_rejects_nested_bridge();

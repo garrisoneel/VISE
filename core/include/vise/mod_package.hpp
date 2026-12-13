@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -143,6 +144,53 @@ inline bool ascii_alnum(char ch) noexcept
 inline char ascii_lower_char(char ch) noexcept
 {
     return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+}
+
+// Strict UTF-8: rejects overlong forms, surrogates and values above U+10FFFF.
+// Windows `std::filesystem::path` refuses to build a path from invalid UTF-8
+// (it throws), so manifest strings that become paths must pass this first.
+inline bool valid_utf8(std::string_view text) noexcept
+{
+    std::size_t i = 0u;
+    while (i < text.size()) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        if (lead < 0x80u) {
+            ++i;
+            continue;
+        }
+        std::size_t continuation = 0u;
+        std::uint32_t code_point = 0u;
+        std::uint32_t minimum = 0u;
+        if ((lead & 0xE0u) == 0xC0u) {
+            continuation = 1u;
+            code_point = lead & 0x1Fu;
+            minimum = 0x80u;
+        } else if ((lead & 0xF0u) == 0xE0u) {
+            continuation = 2u;
+            code_point = lead & 0x0Fu;
+            minimum = 0x800u;
+        } else if ((lead & 0xF8u) == 0xF0u) {
+            continuation = 3u;
+            code_point = lead & 0x07u;
+            minimum = 0x10000u;
+        } else {
+            return false;
+        }
+        if (i + continuation >= text.size())
+            return false;
+        for (std::size_t offset = 1u; offset <= continuation; ++offset) {
+            const auto next = static_cast<unsigned char>(text[i + offset]);
+            if ((next & 0xC0u) != 0x80u)
+                return false;
+            code_point = (code_point << 6u) | (next & 0x3Fu);
+        }
+        if (code_point < minimum || code_point > 0x10FFFFu ||
+            (code_point >= 0xD800u && code_point <= 0xDFFFu)) {
+            return false;
+        }
+        i += continuation + 1u;
+    }
+    return true;
 }
 
 inline std::string ascii_lower(std::string_view text)
@@ -582,6 +630,8 @@ inline bool valid_relative_file(std::string_view rel, std::string_view extension
         return reject("path is empty");
     if (rel.size() > max_relative_path_bytes)
         return reject("path is longer than 512 bytes");
+    if (!detail::valid_utf8(rel))
+        return reject("path must be valid UTF-8");
     if (rel.front() == '/')
         return reject("path must be relative");
     if (rel.find('\\') != std::string_view::npos)
@@ -651,6 +701,29 @@ inline bool path_is_within(const std::filesystem::path& child,
         root_text.push_back('/');
     return child_text.size() > root_text.size() &&
            child_text.compare(0, root_text.size(), root_text) == 0;
+}
+
+// The one package-root rule shared by core (scan, native load, asset roots) and
+// the Luau adapter (discovery, assets): `packages/` is the sibling of the
+// configured scripts directory, so `scripts_dir=custom/scripts` scans
+// `<runner>/custom/packages`. The default `scripts_dir=scripts` keeps
+// `<runner>/packages`. `scripts_dir` may be relative to `runner_root` or
+// already absolute.
+inline std::filesystem::path packages_root_for_scripts(
+    const std::filesystem::path& runner_root, std::string_view scripts_dir)
+{
+    std::filesystem::path scripts = detail::path_from_utf8(scripts_dir);
+    if (!scripts.is_absolute())
+        scripts = runner_root / scripts;
+    scripts = scripts.lexically_normal();
+    // `lexically_normal` keeps a trailing separator, which makes `parent_path`
+    // point at the directory itself instead of its parent.
+    if (!scripts.has_filename() && scripts.has_parent_path())
+        scripts = scripts.parent_path();
+    const auto base = scripts.parent_path();
+    if (base.empty())
+        return runner_root / detail::path_from_utf8(packages_directory_name);
+    return base / detail::path_from_utf8(packages_directory_name);
 }
 
 // Resolves symlinks in parent components and requires the result to stay under
@@ -792,6 +865,12 @@ inline bool package_within_caps(const std::filesystem::path& package_root,
             reason = "the package is over " + std::to_string(max_package_bytes) + " bytes";
             return false;
         }
+    }
+    // A failed increment can still land on `end`, so the loop condition alone
+    // cannot tell a complete walk from one that stopped early.
+    if (ec) {
+        reason = "the package directory cannot be read: " + ec.message();
+        return false;
     }
     return true;
 }
@@ -1107,14 +1186,22 @@ inline PackageEntry scan_entry(const std::filesystem::path& root, bool disabled)
     entry.root = root;
     entry.disabled = disabled;
     entry.id = detail::path_to_utf8(root.filename());
-    auto manifest = load_package_manifest(root);
-    entry.manifest = std::move(manifest.manifest);
-    if (manifest.valid) {
-        entry.valid = true;
-        entry.id = entry.manifest.id;
-    } else {
-        entry.error = manifest.detail.empty() ? manifest_issue_name(manifest.issue) :
-                                                manifest.detail;
+    try {
+        auto manifest = load_package_manifest(root);
+        entry.manifest = std::move(manifest.manifest);
+        if (manifest.valid) {
+            entry.valid = true;
+            entry.id = entry.manifest.id;
+        } else {
+            entry.error = manifest.detail.empty() ? manifest_issue_name(manifest.issue) :
+                                                    manifest.detail;
+        }
+    } catch (const std::system_error& error) {
+        // Windows path construction refuses invalid UTF-8 with an exception.
+        // One malformed package must not take down the scan or the worker.
+        entry.error = "package path is not valid UTF-8: " + std::string(error.what());
+    } catch (const std::bad_alloc&) {
+        entry.error = "out of memory while validating the package";
     }
     return entry;
 }

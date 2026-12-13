@@ -98,6 +98,8 @@ public:
             }
         }
 #else
+        // The flat-load search directory is a Windows DLL concept; Linux only
+        // honors explicit package dependency roots, as it did before packages.
         (void)extra_dll_dir;
         std::vector<std::filesystem::path> search_dirs;
         const auto add_search_dir = [&search_dirs](const std::filesystem::path& dir) {
@@ -110,14 +112,9 @@ public:
             if (std::find(search_dirs.begin(), search_dirs.end(), abs_dir) == search_dirs.end())
                 search_dirs.push_back(std::move(abs_dir));
         };
-        add_search_dir(extra_dll_dir);
         for (const auto& dir : extra_search_dirs)
             add_search_dir(dir);
 
-        // dlopen does not re-read LD_LIBRARY_PATH after startup, so a package
-        // dependency directory has to be placed in the global scope directly.
-        // Only libraries named by the loader's own error are preloaded, and
-        // only after a normal load failed.
         const auto try_load = [&](std::string& error) -> void* {
             dlerror();
             void* handle = dlopen(load_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -128,41 +125,57 @@ public:
             return handle;
         };
 
+        // dlopen does not re-read LD_LIBRARY_PATH after startup, so a package
+        // dependency directory has to be placed in the global scope directly.
+        // Only libraries named by a loader error are preloaded: first the ones
+        // the plugin names, then the ones a failed preload names, so a chain
+        // libA -> libB settles over a few passes.
         std::string error;
         module_ = try_load(error);
-        for (int pass = 0; !module_ && pass < 8 && !search_dirs.empty(); ++pass) {
-            bool preloaded_any = false;
-            for (const auto& dir : search_dirs) {
-                std::error_code ec;
-                for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
-                     it.increment(ec)) {
-                    const auto& candidate = it->path();
-                    if (std::filesystem::is_symlink(it->symlink_status(ec)))
-                        continue;
-                    const auto name = candidate.filename().u8string();
-                    if (name.find(u8".so") == std::u8string::npos)
-                        continue;
-                    const std::string filename(reinterpret_cast<const char*>(name.data()),
-                                               name.size());
-                    if (error.find(filename) == std::string::npos)
-                        continue;
-                    if (std::find(preloaded_paths_.begin(), preloaded_paths_.end(),
-                                  candidate) != preloaded_paths_.end()) {
-                        continue;
-                    }
-                    dlerror();
-                    if (void* handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
-                        preloaded_.push_back(handle);
-                        preloaded_paths_.push_back(candidate);
-                        preloaded_any = true;
-                    } else {
-                        (void)dlerror();
+        if (!module_ && !search_dirs.empty()) {
+            std::vector<std::string> errors{error};
+            for (int pass = 0; !module_ && pass < 8; ++pass) {
+                bool progress = false;
+                for (const auto& dir : search_dirs) {
+                    std::error_code ec;
+                    for (std::filesystem::directory_iterator it(dir, ec), end;
+                         !ec && it != end; it.increment(ec)) {
+                        const auto& candidate = it->path();
+                        if (std::filesystem::is_symlink(it->symlink_status(ec)))
+                            continue;
+                        const auto name = candidate.filename().u8string();
+                        if (name.find(u8".so") == std::u8string::npos)
+                            continue;
+                        const std::string filename(reinterpret_cast<const char*>(name.data()),
+                                                   name.size());
+                        const bool named = std::any_of(
+                            errors.begin(), errors.end(),
+                            [&filename](const std::string& message) {
+                                return message.find(filename) != std::string::npos;
+                            });
+                        if (!named)
+                            continue;
+                        if (std::find(preloaded_paths_.begin(), preloaded_paths_.end(),
+                                      candidate) != preloaded_paths_.end()) {
+                            continue;
+                        }
+                        dlerror();
+                        if (void* handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+                            preloaded_.push_back(handle);
+                            preloaded_paths_.push_back(candidate);
+                            progress = true;
+                        } else if (const char* message = dlerror()) {
+                            // The failure names the next missing library; a later
+                            // pass preloads that one, then retries this file.
+                            if (std::find(errors.begin(), errors.end(), message) == errors.end())
+                                errors.emplace_back(message);
+                        }
                     }
                 }
+                if (!progress)
+                    break;
+                module_ = try_load(error);
             }
-            if (!preloaded_any)
-                break;
-            module_ = try_load(error);
         }
         if (!module_)
             error_message_ = error;

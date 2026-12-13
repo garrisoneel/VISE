@@ -111,6 +111,16 @@ bool stale_shadow(const std::filesystem::path& path)
     return match.ec == std::errc{} && match.ptr == last && process_has_exited(pid);
 }
 
+bool excluded_path(const std::vector<PluginManager::ExcludedPlugin>& exclusions,
+                   const std::filesystem::path& path)
+{
+    const auto filename = plugin_display_name(path);
+    return std::any_of(exclusions.begin(), exclusions.end(),
+                       [&filename](const PluginManager::ExcludedPlugin& item) {
+                           return mod_package::same_plugin_filename(filename, item.filename);
+                       });
+}
+
 } // namespace
 
 PluginManager::PluginManager(Core& core)
@@ -208,7 +218,7 @@ PluginManager::LoadedPlugin& PluginManager::add_plugin(
     std::vector<std::filesystem::path> dependency_dirs)
 {
     return plugins_.emplace_back(LoadedPlugin{path, plugin_display_name(path), is_bridge(path),
-                                             false, std::move(dependency_dirs), nullptr});
+                                             false, false, std::move(dependency_dirs), nullptr});
 }
 
 std::filesystem::path PluginManager::shadow_directory(const std::filesystem::path& plugins_dir)
@@ -306,13 +316,16 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
     }
 
     auto dependency_dirs = plugin.dependency_dirs;
+    std::filesystem::path flat_dll_dir;
     if (dependency_dirs.empty()) {
+        // Flat loads keep their pre-packages behavior: the runner root is a DLL
+        // search directory on Windows and is ignored on Linux, where only
+        // package dependency roots participate in the preload fallback.
         const auto parent_dir = source.parent_path().parent_path();
         if (!parent_dir.empty())
-            dependency_dirs.push_back(parent_dir);
+            flat_dll_dir = parent_dir;
     }
-    auto module = std::make_unique<OfflineModule>(target, shadow, std::filesystem::path{},
-                                                  dependency_dirs);
+    auto module = std::make_unique<OfflineModule>(target, shadow, flat_dll_dir, dependency_dirs);
     if (!module->loaded())
         return make_load_error(*module, source);
     const auto entry = plain ? nullptr : module->own_symbol<vise_plugin_entry_fn>("vise_plugin_init");
@@ -384,6 +397,10 @@ PluginLoadDiagnostic PluginManager::load_plugin(
         return error(path, PluginLoadError::init_failed, VISE_ERR_ALREADY_REGISTERED, "already loaded");
 
     const bool shadow = use_shadow && shadow_copy_ && !plugin->protected_bridge;
+    // `use_shadow == false` is the package-native path: the file loads where it
+    // lives, so no later reload may copy it into a `.vise-hot` inside the package.
+    if (!use_shadow)
+        plugin->restart_only = true;
     const auto stamp = shadow ? file_stamp(normalized) : std::nullopt;
     auto result = load(*plugin, shadow, true, stamp);
     if (watch_ && stamp && !result.plain) {
@@ -400,8 +417,10 @@ DirectoryLoadReport PluginManager::load_directory(
     const auto root = normalized_path(directory);
     if (shadow_copy_)
         (void)shadow_directory(root);
-    if (watch_)
+    if (watch_) {
         watch_directory_ = root;
+        watch_exclusions_ = exclusions;
+    }
 
     DirectoryLoadReport report{};
     for (const auto& path : scan(root)) {
@@ -513,6 +532,13 @@ PluginLoadDiagnostic PluginManager::reload(LoadedPlugin& plugin,
     if (plugin.protected_bridge || plugin.plain)
         return error(plugin.path, PluginLoadError::init_failed, VISE_ERR_NOT_SUPPORTED,
                      "this module is ineligible for reload");
+    if (plugin.restart_only) {
+        auto result = error(plugin.path, PluginLoadError::init_failed, VISE_ERR_NOT_SUPPORTED,
+                            "package natives are restart-scoped and cannot be reloaded in place");
+        if (!automatic)
+            core_.log(VISE_LOG_INFO, "plugin '" + plugin.display_name + "' is restart-scoped");
+        return result;
+    }
     auto result = stamp ? load(plugin, true, false, stamp) :
                           error(plugin.path, PluginLoadError::module_load_failed, VISE_ERR_UNAVAILABLE,
                                 "source is missing or is not a regular file");
@@ -549,8 +575,10 @@ PluginLoadDiagnostic PluginManager::reload_plugin(const std::filesystem::path& n
     if (plugin) {
         const auto stamp = file_stamp(plugin->path);
         auto result = reload(*plugin, stamp, false);
-        if (watch_ && stamp && result.error != PluginLoadError::source_busy)
+        if (watch_ && stamp && !plugin->restart_only &&
+            result.error != PluginLoadError::source_busy) {
             observations_.insert_or_assign(plugin->path, Observation{*stamp, Clock::now(), true});
+        }
         return result;
     }
     const auto result = error(name_or_path, PluginLoadError::init_failed, VISE_ERR_NOT_FOUND,
@@ -562,7 +590,7 @@ PluginLoadDiagnostic PluginManager::reload_plugin(const std::filesystem::path& n
 void PluginManager::reload_all_eligible()
 {
     for (auto& plugin : plugins_) {
-        if (!plugin.protected_bridge && !plugin.plain)
+        if (!plugin.protected_bridge && !plugin.plain && !plugin.restart_only)
             (void)reload_plugin(plugin.path);
     }
 }
@@ -577,6 +605,10 @@ void PluginManager::poll(Clock::time_point now)
         return !std::binary_search(paths.begin(), paths.end(), observation.first);
     });
     for (const auto& path : paths) {
+        // A flat file whose filename a package declares stays skipped for the
+        // whole session, not just the startup scan.
+        if (excluded_path(watch_exclusions_, path))
+            continue;
         auto* plugin = find_path(path);
         if (is_bridge(path) || (plugin && plugin->plain))
             continue;
@@ -643,6 +675,7 @@ void PluginManager::unload_all() noexcept
     observations_.clear();
     skipped_links_.clear();
     watch_directory_.clear();
+    watch_exclusions_.clear();
     cleaned_directories_.clear();
 }
 
@@ -657,7 +690,7 @@ PluginManager::Counts PluginManager::counts() const
             ++result.loaded;
         else
             ++result.failed;
-        if (!plugin.protected_bridge)
+        if (!plugin.protected_bridge && !plugin.restart_only)
             ++result.reloadable;
     }
     return result;

@@ -58,30 +58,33 @@ std::string lowercase_extension(const std::filesystem::path& file)
     return out;
 }
 
-// Reads at most `limit + 1` bytes of a regular, non-symlink file. `out.size() > limit`
-// means the file is over the limit; the caller decides whether that is an oversized
-// entry or a module that require() will refuse.
+// Reads at most `limit + 1` bytes of a regular, non-symlink file, so a file that
+// grows after the earlier size check is still classified by its real size.
+// `out.size() > limit` means the file is over the limit; the caller decides
+// whether that is an oversized entry or a module that require() will refuse.
 bool read_file_prefix(const std::filesystem::path& file, std::size_t limit, std::string& out)
 {
     out.clear();
     if (!is_plain_file(file))
         return false;
-    std::error_code ec;
-    const std::uintmax_t size = std::filesystem::file_size(file, ec);
-    if (ec)
-        return false;
-    const std::uintmax_t bounded =
-        limit == std::numeric_limits<std::size_t>::max()
-            ? size
-            : std::min<std::uintmax_t>(size, static_cast<std::uintmax_t>(limit) + 1u);
+    const std::size_t cap = limit == std::numeric_limits<std::size_t>::max()
+                                ? std::numeric_limits<std::size_t>::max()
+                                : limit + 1u;
     std::ifstream in(file, std::ios::binary);
     if (!in)
         return false;
-    out.resize(static_cast<std::size_t>(bounded));
-    in.read(out.data(), static_cast<std::streamsize>(out.size()));
-    if (in.bad())
-        return false;
-    out.resize(static_cast<std::size_t>(in.gcount()));
+    char buffer[64u * 1024u];
+    while (out.size() < cap) {
+        const std::size_t want = std::min<std::size_t>(cap - out.size(), sizeof(buffer));
+        in.read(buffer, static_cast<std::streamsize>(want));
+        const auto count = static_cast<std::size_t>(in.gcount());
+        if (count != 0u)
+            out.append(buffer, count);
+        if (in.bad())
+            return false;
+        if (count < want)
+            break; // EOF (or a short read) before the cap
+    }
     return true;
 }
 
@@ -93,7 +96,7 @@ bool is_windows_path_prefix(std::string_view path) noexcept
            ((path[0] == '\\' && path[1] == '\\') || (path[0] == '/' && path[1] == '/'));
 }
 
-bool split_relative_segments(std::string_view text, std::vector<std::string_view>& out) noexcept
+bool split_relative_segments(std::string_view text, std::vector<std::string_view>& out)
 {
     out.clear();
     std::size_t pos = 0u;
@@ -115,7 +118,7 @@ bool split_relative_segments(std::string_view text, std::vector<std::string_view
 // (non-symlinked) directory and the target itself is a regular file.
 bool plain_contained_file(const std::filesystem::path& root,
                           const std::vector<std::string_view>& segments,
-                          std::filesystem::path& target) noexcept
+                          std::filesystem::path& target)
 {
     if (!is_plain_directory(root))
         return false;
@@ -134,7 +137,7 @@ bool plain_contained_file(const std::filesystem::path& root,
 }
 
 bool contained_under(const std::filesystem::path& root,
-                     const std::filesystem::path& target) noexcept
+                     const std::filesystem::path& target)
 {
     std::error_code ec;
     const std::filesystem::path canonical_root = std::filesystem::weakly_canonical(root, ec);
@@ -155,68 +158,13 @@ bool contained_under(const std::filesystem::path& root,
     return true;
 }
 
-bool package_within_caps(const std::filesystem::path& root, std::string& error)
-{
-    std::error_code ec;
-    std::filesystem::recursive_directory_iterator it(
-        root, std::filesystem::directory_options::skip_permission_denied, ec), end;
-    if (ec) {
-        error = "the package folder cannot be read";
-        return false;
-    }
-    std::size_t files = 0u;
-    std::uintmax_t bytes = 0u;
-    std::size_t scanned = 0u;
-    for (; it != end; it.increment(ec)) {
-        if (ec) {
-            error = "the package folder cannot be read";
-            return false;
-        }
-        if (++scanned > max_package_scan_entries) {
-            error = "the package has more than " + std::to_string(max_package_scan_entries) +
-                    " entries";
-            return false;
-        }
-        const auto status = it->symlink_status(ec);
-        if (ec) {
-            error = "a package entry cannot be read";
-            return false;
-        }
-        if (vise::mod_package::is_link_or_reparse_point(it->path())) {
-            if (std::filesystem::is_directory(it->status(ec)) && !ec)
-                it.disable_recursion_pending();
-            continue;
-        }
-        if (!std::filesystem::is_regular_file(status))
-            continue;
-        if (++files > max_package_files) {
-            error = "the package has more than " + std::to_string(max_package_files) + " files";
-            return false;
-        }
-        const std::uintmax_t size = it->file_size(ec);
-        if (ec) {
-            error = "a package file's size cannot be read";
-            return false;
-        }
-        bytes += size;
-        if (bytes > max_package_bytes) {
-            error = "the package is over " + std::to_string(max_package_bytes) + " bytes";
-            return false;
-        }
-    }
-    return true;
-}
-
-// Maps a shared-scan package into the Luau watch shape and applies the Luau-only
-// file/byte caps. Manifest schema, id, entry and containment rules belong to
-// `vise::mod_package`.
+// Maps a shared-scan package into the Luau watch shape. Manifest schema, id,
+// entry, containment and the per-package file/byte caps all belong to
+// `vise::mod_package`; the watcher re-applies the caps only to hot changes.
 std::optional<PackageInfo> package_info_from(
     const vise::mod_package::PackageManifest& manifest,
     const std::filesystem::path& package_root, std::string& error)
 {
-    if (!package_within_caps(package_root, error))
-        return std::nullopt;
-
     PackageInfo package;
     package.id = manifest.id;
     package.name = manifest.name;
@@ -230,7 +178,6 @@ std::optional<PackageInfo> package_info_from(
         error = "the package folder cannot be resolved";
         return std::nullopt;
     }
-    package.entry_path = package.root / utf8_path(package.entry);
     return package;
 }
 
@@ -356,11 +303,31 @@ std::optional<PackageSnapshot> PackageWatch::read_snapshot()
         return std::nullopt;
     unavailable_ = false;
 
+    const auto previous_for = [this](const std::u8string& key) -> const PackageScriptSource* {
+        if (!observed_)
+            return nullptr;
+        for (const auto& item : observed_->scripts) {
+            if (identity(item.package) == key)
+                return &item;
+        }
+        return nullptr;
+    };
+
     PackageSnapshot snapshot;
     std::string contents;
     for (const PackageInfo& package : packages_) {
         const std::u8string key = identity(package);
-        if (!read_file_prefix(package.entry_path, max_source_bytes_, contents))
+
+        // Re-walk the entry path on every poll: discovery checked the parent
+        // directories once, and one of them can be replaced by a link later.
+        std::vector<std::string_view> entry_segments;
+        std::filesystem::path entry_path;
+        if (!split_relative_segments(package.entry, entry_segments) ||
+            !plain_contained_file(package.root, entry_segments, entry_path) ||
+            !contained_under(package.root, entry_path)) {
+            continue; // removed, unreadable or no longer contained
+        }
+        if (!read_file_prefix(entry_path, max_source_bytes_, contents))
             continue; // removed or unreadable: the running version is unloaded
         if (contents.size() > max_source_bytes_) {
             snapshot.oversized.insert(key);
@@ -377,12 +344,17 @@ std::optional<PackageSnapshot> PackageWatch::read_snapshot()
             std::filesystem::recursive_directory_iterator it(
                 lib, std::filesystem::directory_options::skip_permission_denied, ec), end;
             std::size_t scanned = 0u;
+            bool complete = true;
             for (; !ec && it != end; it.increment(ec)) {
-                if (++scanned > max_package_scan_entries)
+                if (++scanned > vise::mod_package::max_package_scan_entries) {
+                    complete = false;
                     break;
+                }
                 const auto status = it->symlink_status(ec);
-                if (ec)
+                if (ec) {
+                    complete = false;
                     break;
+                }
                 if (vise::mod_package::is_link_or_reparse_point(it->path())) {
                     if (std::filesystem::is_directory(it->status(ec)) && !ec)
                         it.disable_recursion_pending();
@@ -416,7 +388,55 @@ std::optional<PackageSnapshot> PackageWatch::read_snapshot()
                 }
                 item.modules.insert_or_assign(std::move(module_key), version);
             }
+            if (ec || !complete)
+                snapshot.complete = false;
         }
+
+        // The whole-package caps apply to hot changes too: startup rejects an
+        // over-cap package, and an edit that grows one past the limits must not
+        // be loaded. The last good version keeps running until it recovers.
+        const auto* previous = previous_for(key);
+        const bool changed =
+            previous == nullptr || previous->source != item.source ||
+            previous->modules != item.modules || previous->package != item.package;
+        if (changed) {
+            auto rejection = cap_rejected_.find(key);
+            const bool known_rejection =
+                rejection != cap_rejected_.end() && rejection->second.source == item.source &&
+                rejection->second.modules == item.modules;
+            std::string cap_error;
+            bool over_caps = false;
+            if (known_rejection) {
+                over_caps = true;
+                // Re-check an unchanged over-cap package now and then. Deleting
+                // unrelated files brings it back within the caps, and the
+                // pending edit can then load on the next complete snapshot.
+                if (++rejection->second.checks % 8u == 0u) {
+                    if (vise::mod_package::package_within_caps(package.root, cap_error)) {
+                        cap_rejected_.erase(rejection);
+                        over_caps = false;
+                    }
+                }
+            } else if (!vise::mod_package::package_within_caps(package.root, cap_error)) {
+                over_caps = true;
+                cap_rejected_.insert_or_assign(key, CapRejection{item.source, item.modules});
+                if (log_) {
+                    log_("Luau package '" + package.id + "' " +
+                         (previous ? "not reloaded: " : "not loaded: ") + cap_error +
+                         (previous ? "; its last working version keeps running" :
+                                     "; package contents stay unloaded"));
+                }
+            } else {
+                cap_rejected_.erase(key);
+            }
+            if (over_caps) {
+                if (previous == nullptr)
+                    continue;
+                item.source = previous->source;
+                item.modules = previous->modules;
+            }
+        }
+
         snapshot.scripts.push_back(std::move(item));
     }
     return snapshot;
@@ -436,6 +456,17 @@ const PackageSnapshot* PackageWatch::poll(double seconds, bool include_unchanged
         pending_ = false;
         return nullptr;
     }
+    if (!next->complete) {
+        // A partial module walk cannot prove that no module changed; keep the
+        // last complete version so its edits still trigger a reload later.
+        if (!incomplete_reported_ && log_) {
+            log_("Luau package scan incomplete (entry limit or read error); keeping the last "
+                 "known package versions");
+            incomplete_reported_ = true;
+        }
+        return nullptr;
+    }
+    incomplete_reported_ = false;
     if (!observed_ || *observed_ != *next) {
         observed_ = std::move(next);
         pending_ = true;

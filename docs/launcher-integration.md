@@ -97,7 +97,7 @@ Package support is advertised by the bundle manifest, not by the version string:
 
 - A bundle that supports `packages/<id>/` lists `"features": ["packages"]`.
 - A launcher must install a package as one `packages/<id>/` folder only when the installed `vise-bundle.json` contains `"packages"` in `features`. Checking the feature list is the contract; do not infer package support from `version`, `abi`, or file presence.
-- When the field is absent, or does not contain `"packages"`, deploy the same mod flat instead: entry `scripts/<id>.luau`, local modules `scripts/lib/<id>/**`, assets `scripts/<id>/assets/**`, and native files `plugins/<id>__<name>.asi`. Old runtimes ignore `packages/` entirely, so a package installed against an old bundle is inert.
+- When the field is absent, or does not contain `"packages"`, deploy flat only if the bundle also ships a flat-compatible variant: entry `scripts/<id>.luau`, local modules `scripts/lib/<id>/**`, assets `scripts/<id>/assets/**`, and native files `plugins/<id>__<name>.asi`. Copying package files into those paths is not a working fallback: `require("@/core")`, `@/assets/...`, and `vise.mod` are package-only (old runtimes reject `@/`, and current flat scripts cannot load package modules). Without an author-provided flat variant, refuse the install and require a package-capable bundle instead of half-converting the mod. Old runtimes ignore `packages/` entirely, so a package installed against an old bundle is inert.
 - Unknown `features` entries must be ignored; the list is additive across releases, and old consumers that do not read it keep working.
 
 ---
@@ -152,7 +152,7 @@ VISE attaches on Windows through the runner directory's `xinput1_4.dll` proxy. A
 
 ### Package Root (`packages/<id>/`)
 
-`packages/` is the **user mod root**, not an installer-managed runtime path. The runtime only reads it: `vise_core.dll` / `libvise_core.so` and `vise-luau.asi` create nothing there and never write inside a package. A launcher, the user, or the mod manager owns every byte under `packages/`, and VISE upgrades must leave it intact. The root is fixed at `<runner-bin-dir>/packages/` on Windows and `$VISE_ROOT_DIR/packages/` on Linux; it has no `vise.ini` key. A root that is itself a symbolic link, junction, or reparse point is not followed: the scan is skipped and one warning is logged.
+`packages/` is the **user mod root**, not an installer-managed runtime path. The runtime only reads it: `vise_core.dll` / `libvise_core.so` and `vise-luau.asi` create nothing there and never write inside a package. A launcher, the user, or the mod manager owns every byte under `packages/`, and VISE upgrades must leave it intact. The root is the sibling of the configured scripts directory: `<runner-bin-dir>/packages/` with the default `scripts_dir=scripts` (`$VISE_ROOT_DIR/packages/` on Linux), and `<runner-bin-dir>/custom/packages/` with `scripts_dir=custom/scripts`. Core scanning, package-native loading, Luau discovery and asset lookup all use that one rule, so a launcher must not place packages anywhere else. There is no separate `vise.ini` key for it. A root that is itself a symbolic link, junction, or reparse point is not followed: the scan is skipped and one warning is logged.
 
 A mod is exactly one directory:
 
@@ -206,7 +206,7 @@ Runtime rules a launcher can rely on:
 
 `plugins` in `vise.mod.json` lets a package ship a native `.asi`/`.so`, loaded through the same trust boundary as a flat `plugins/*.asi`. VISE has no signature or per-plugin confirmation model, and currently neither `Install-VISE.cmd` nor `vise-manage` prompts for a native file. A package makes that native code less visible because it is no longer a file sitting directly in `plugins/`.
 
-- Read `vise.mod.json -> plugins` before installing; that list is the complete set of native files the runtime will load. A native file inside the package that the manifest does not list is never loaded, and should be reported as a package inconsistency rather than silently ignored.
+- Read `vise.mod.json -> plugins` before installing; that list controls which native files the runtime loads *directly*. It is not a complete list of code that can execute: on Linux a declared plugin's unresolved dependencies are preloaded from the package plugin directory, so an undeclared sibling library named by the loader can also be mapped. Treat the whole `packages/<id>/plugins/` folder as native code, and report undeclared library files as a package inconsistency. An ELF dependency without a `DT_SONAME` (or its own `$ORIGIN` search path) may still fail to resolve even when present; the loader fallback cannot fix that.
 - Treat a package with a non-empty `plugins` list as executable code: require explicit user opt-in in the launcher UI, show the declared filenames, and say which package they belong to. Do not auto-install such a package from an untrusted source.
 - A package may not escalate: it cannot declare bridge status or replace `xinput1_4.dll`. Bridge identity remains first-party and path-based.
 - If VISE later adds a native-plugin prompt, it applies to flat and package natives alike; a launcher-side opt-in remains valid until then.
@@ -384,7 +384,7 @@ VISE_ROOT_DIR=/home/deck/vise LD_PRELOAD=/home/deck/vise/libvise_core.so %comman
 
 ### Linux Package Root
 
-Package discovery uses `$VISE_ROOT_DIR/packages/` with the same manifest, `.disabled`, load-order, and trust rules as Windows. The Luau package root resolves as `<scripts_dir>/../packages/`, which is the same directory for the default layout. A package or package root outside `VISE_ROOT_DIR` is not supported: `libvise_core.so` does not follow a symlinked package directory or a manifest/entry that escapes the package, and a launcher must not point `VISE_ROOT_DIR` at a tree it does not own. Disable a package on Linux with `packages/<id>/` <-> `packages/.disabled/<id>/`; the runtime performs no writes under `packages/`.
+Package discovery uses the sibling of the configured scripts directory — `$VISE_ROOT_DIR/packages/` by default, or `$VISE_ROOT_DIR/custom/packages/` with `scripts_dir=custom/scripts` — with the same manifest, `.disabled`, load-order, and trust rules as Windows. Core scanning/native loading and Luau discovery both resolve `<scripts_dir>/../packages/`, so they always agree. A package or package root outside `VISE_ROOT_DIR` is not supported: `libvise_core.so` does not follow a symlinked package directory or a manifest/entry that escapes the package, and a launcher must not point `VISE_ROOT_DIR` at a tree it does not own. Disable a package on Linux with `packages/<id>/` <-> `packages/.disabled/<id>/`; the runtime performs no writes under `packages/`.
 
 ### Programmatic Linux Bootstrap (`dlopen` + `vise_core_bootstrap_utf8`)
 

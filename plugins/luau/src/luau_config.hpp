@@ -64,9 +64,4 @@ std::optional<std::filesystem::path> resolve_module_path(
 std::optional<std::filesystem::path> resolve_package_module_path(
     const std::filesystem::path& package_root, std::string_view module_name) noexcept;
 
-// A package id becomes a directory name, a storage file stem and a log/menu identity:
-// 1..64 bytes, [A-Za-z0-9][A-Za-z0-9._-]*, and never a Windows device name or one of
-// the reserved loader names (`lib`, `examples`, `.data`, `.disabled`).
-bool is_valid_package_id(std::string_view id) noexcept;
-
 } // namespace vise::luau

@@ -4563,9 +4563,8 @@ private:
             uint32_t game_ui_hud_missing = 0u;
             const std::string game_ui_scripts_dir =
                 path_to_utf8(root_path / utf8_to_path(config.scripts_dir));
-            const std::string game_ui_packages_dir =
-                path_to_utf8(root_path /
-                             utf8_to_path(vise::mod_package::packages_directory_name));
+            const std::string game_ui_packages_dir = path_to_utf8(
+                vise::mod_package::packages_root_for_scripts(root_path, config.scripts_dir));
             const bool game_ui_ready = vise::core::init_game_ui(
                 g_game_ui, matched_base, match->identity.image_size, matched_profile->build,
                 game_ui_scripts_dir, game_ui_packages_dir, &native_registry,
@@ -5208,7 +5207,7 @@ private:
             }
 
             const std::filesystem::path packages_dir =
-                root_path / utf8_to_path(vise::mod_package::packages_directory_name);
+                vise::mod_package::packages_root_for_scripts(root_path, config.scripts_dir);
             const auto package_scan = vise::mod_package::scan_packages(packages_dir);
             if (!package_scan.root_error.empty())
                 log(VISE_LOG_WARN, package_scan.root_error);
@@ -5397,7 +5396,8 @@ private:
                 // scripts folder stays first; package assets resolve under packages/.
                 overlay.set_asset_roots(
                     {scripts_dir,
-                     root_path / utf8_to_path(vise::mod_package::packages_directory_name)});
+                     vise::mod_package::packages_root_for_scripts(root_path,
+                                                                  config.scripts_dir)});
                 if (luau_set_ui_bridge != nullptr && luau_dispatch_ui != nullptr) {
                     const auto imgui_bridge = vise::core::make_imgui_ui_draw_bridge();
                     luau_ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
