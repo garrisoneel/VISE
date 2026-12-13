@@ -1,6 +1,6 @@
 #include "package_watch.hpp"
 
-#include "storage.hpp"
+#include <vise/mod_package.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -207,37 +207,31 @@ bool package_within_caps(const std::filesystem::path& root, std::string& error)
     return true;
 }
 
-bool parse_entry(const std::filesystem::path& root, std::string_view entry,
-                 std::string& normalized, std::filesystem::path& entry_path,
-                 std::string& error)
+// Maps a shared-scan package into the Luau watch shape and applies the Luau-only
+// file/byte caps. Manifest schema, id, entry and containment rules belong to
+// `vise::mod_package`.
+std::optional<PackageInfo> package_info_from(
+    const vise::mod_package::PackageManifest& manifest,
+    const std::filesystem::path& package_root, std::string& error)
 {
-    if (entry.empty() || entry.size() > max_entry_path_bytes) {
-        error = "entry must be 1 to " + std::to_string(max_entry_path_bytes) + " bytes";
-        return false;
+    if (!package_within_caps(package_root, error))
+        return std::nullopt;
+
+    PackageInfo package;
+    package.id = manifest.id;
+    package.name = manifest.name;
+    package.version = manifest.version;
+    package.entry = manifest.entry;
+    package.load_order = static_cast<int>(manifest.load_order);
+
+    std::error_code ec;
+    package.root = std::filesystem::weakly_canonical(package_root, ec);
+    if (ec || package.root.empty()) {
+        error = "the package folder cannot be resolved";
+        return std::nullopt;
     }
-    if (entry.find('\0') != std::string_view::npos ||
-        entry.find('\\') != std::string_view::npos ||
-        entry.find(':') != std::string_view::npos ||
-        entry.front() == '/' || is_windows_path_prefix(entry)) {
-        error = "entry must be a relative path inside the package";
-        return false;
-    }
-    std::vector<std::string_view> segments;
-    if (!split_relative_segments(entry, segments)) {
-        error = "entry must not contain empty, '.' or '..' segments";
-        return false;
-    }
-    if (lowercase_extension(std::filesystem::path(utf8_path(entry))) != ".luau") {
-        error = "entry must be a .luau file";
-        return false;
-    }
-    if (!plain_contained_file(root, segments, entry_path) ||
-        !contained_under(root, entry_path)) {
-        error = "entry is missing, is not a regular file, or leaves the package";
-        return false;
-    }
-    normalized.assign(entry.begin(), entry.end());
-    return true;
+    package.entry_path = package.root / utf8_path(package.entry);
+    return package;
 }
 
 } // namespace
@@ -262,111 +256,14 @@ std::optional<PackageInfo> load_package_manifest(const std::filesystem::path& pa
         error = "the package folder is missing or is a symlink";
         return std::nullopt;
     }
-    const std::filesystem::path manifest_path = package_root / "vise.mod.json";
-    std::string text;
-    if (!read_file_prefix(manifest_path, max_package_manifest_bytes, text)) {
-        error = "vise.mod.json is missing, is a symlink, or cannot be read";
+    const auto result = vise::mod_package::load_package_manifest(package_root);
+    if (!result.valid) {
+        error = result.detail.empty()
+                    ? std::string(vise::mod_package::manifest_issue_name(result.issue))
+                    : result.detail;
         return std::nullopt;
     }
-    if (text.size() > max_package_manifest_bytes) {
-        error = "vise.mod.json is over " + std::to_string(max_package_manifest_bytes) + " bytes";
-        return std::nullopt;
-    }
-
-    DataValue parsed;
-    if (!parse_json(text, parsed, max_package_manifest_bytes) || !parsed.is_object()) {
-        error = "vise.mod.json is not a valid JSON object";
-        return std::nullopt;
-    }
-    const auto& fields = std::get<DataObject>(parsed.value);
-    const auto field = [&fields](std::string_view name) -> const DataValue* {
-        const auto it = fields.find(std::string(name));
-        return it == fields.end() ? nullptr : &it->second;
-    };
-    const auto string_field = [&field](std::string_view name, std::string& out) {
-        const DataValue* value = field(name);
-        if (!value || !value->is_string())
-            return false;
-        out = std::get<std::string>(value->value);
-        return true;
-    };
-
-    std::string schema;
-    if (!string_field("schema", schema)) {
-        error = "schema must be a string";
-        return std::nullopt;
-    }
-    if (schema != "vise.mod.v1") {
-        error = "schema must be \"vise.mod.v1\"";
-        return std::nullopt;
-    }
-
-    PackageInfo package;
-    if (!string_field("id", package.id)) {
-        error = "id must be a string";
-        return std::nullopt;
-    }
-    if (!is_valid_package_id(package.id)) {
-        error = "id is not a valid package name";
-        return std::nullopt;
-    }
-    if (package.id != path_text(package_root.filename())) {
-        error = "id must equal the package folder name";
-        return std::nullopt;
-    }
-
-    package.name = package.id;
-    if (const DataValue* value = field("name"); value) {
-        if (!value->is_string()) {
-            error = "name must be a string";
-            return std::nullopt;
-        }
-        package.name = std::get<std::string>(value->value);
-    }
-    if (const DataValue* value = field("version"); value) {
-        if (!value->is_string()) {
-            error = "version must be a string";
-            return std::nullopt;
-        }
-        package.version = std::get<std::string>(value->value);
-    }
-    if (const DataValue* value = field("load_order"); value) {
-        if (!value->is_number()) {
-            error = "load_order must be a number";
-            return std::nullopt;
-        }
-        const double order = std::get<double>(value->value);
-        if (!std::isfinite(order) || std::trunc(order) != order ||
-            order < static_cast<double>(std::numeric_limits<int>::min()) ||
-            order > static_cast<double>(std::numeric_limits<int>::max())) {
-            error = "load_order must be an integer";
-            return std::nullopt;
-        }
-        package.load_order = static_cast<int>(order);
-    }
-
-    std::string entry = "scripts/main.luau";
-    if (const DataValue* value = field("entry"); value) {
-        if (!value->is_string()) {
-            error = "entry must be a string";
-            return std::nullopt;
-        }
-        entry = std::get<std::string>(value->value);
-    }
-    if (!parse_entry(package_root, entry, package.entry, package.entry_path, error))
-        return std::nullopt;
-
-    if (!package_within_caps(package_root, error))
-        return std::nullopt;
-
-    std::error_code ec;
-    package.root = std::filesystem::weakly_canonical(package_root, ec);
-    if (ec || package.root.empty()) {
-        error = "the package folder cannot be resolved";
-        return std::nullopt;
-    }
-    package.entry_path = package.root / utf8_path(package.entry);
-    return package;
+    return package_info_from(result.manifest, package_root, error);
 }
 
 std::vector<PackageInfo> discover_packages(
@@ -377,46 +274,33 @@ std::vector<PackageInfo> discover_packages(
     if (!is_plain_directory(packages_dir))
         return found;
 
-    std::error_code ec;
-    std::filesystem::directory_iterator it(
-        packages_dir, std::filesystem::directory_options::skip_permission_denied, ec), end;
-    if (ec)
-        return found;
+    const auto scan = vise::mod_package::scan_packages(packages_dir);
+    const auto report_skip = [&log](std::string_view id, std::string_view detail) {
+        if (!log)
+            return;
+        // Active-package errors already carry a `package '<id>': ` prefix.
+        const std::string prefix = "package '" + std::string(id) + "': ";
+        if (detail.starts_with(prefix))
+            detail.remove_prefix(prefix.size());
+        log("Luau package '" + std::string(id) + "' skipped: " + std::string(detail));
+    };
 
-    for (; it != end; it.increment(ec)) {
-        if (ec)
-            return found;
-        const std::filesystem::path root = it->path();
-        const std::string folder = path_text(root.filename());
-        if (folder.empty() || folder.front() == '.')
-            continue; // .disabled, .data and editor droppings are not packages
-        const auto status = it->symlink_status(ec);
-        if (ec)
-            continue;
-        if (std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status))
-            continue;
+    for (const auto& entry : scan.invalid) {
+        if (entry.disabled)
+            continue; // core validates disabled packages; Luau never loads them
+        report_skip(entry.id, entry.error);
+    }
 
-        std::error_code manifest_ec;
-        const auto manifest_status =
-            std::filesystem::symlink_status(root / "vise.mod.json", manifest_ec);
-        if (manifest_ec || manifest_status.type() == std::filesystem::file_type::not_found)
-            continue; // no manifest, no package behavior change
-
+    found.reserve(scan.active.size());
+    for (const auto& entry : scan.active) {
         std::string error;
-        auto package = load_package_manifest(root, error);
+        auto package = package_info_from(entry.manifest, entry.root, error);
         if (!package) {
-            if (log)
-                log("Luau package '" + folder + "' skipped: " + error);
+            report_skip(entry.id, error);
             continue;
         }
         found.push_back(std::move(*package));
     }
-
-    std::sort(found.begin(), found.end(), [](const PackageInfo& a, const PackageInfo& b) {
-        if (a.load_order != b.load_order)
-            return a.load_order < b.load_order;
-        return a.id < b.id;
-    });
     return found;
 }
 

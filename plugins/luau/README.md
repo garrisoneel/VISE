@@ -139,7 +139,7 @@ packages/vise_trailer/
 ```
 
 `id` must equal the folder name and match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`;
-`entry` defaults to `scripts/main.luau` and must stay inside the package.
+`schema`, `id` and `entry` are required, and `entry` must stay inside the package.
 Packages load after flat `scripts/*.luau`, sorted by `(load_order, id)`. One
 package occupies one `max_scripts` slot; over the limit it is skipped with a
 warning. A flat `<id>.luau` that collides with a package id is not loaded and

@@ -22,13 +22,11 @@ namespace vise::luau {
 //   packages/<id>/scripts/lib/*.luau       (modules, not separate scripts)
 //   packages/<id>/assets/*                 (served through "@/assets/...")
 //
-// `packages/.disabled/<id>/` is never discovered. The parser here is local to the
-// Luau plugin until core ships `core/include/vise/mod_package.hpp`; when it does,
-// replace load_package_manifest/discover_packages with that shared parser and keep
-// the PackageInfo shape.
+// `packages/.disabled/<id>/` is never discovered. Manifest parsing and package
+// discovery come from the shared `vise::mod_package` contract in
+// <vise/mod_package.hpp>; the adapters below map its scan entries into
+// `PackageInfo` and add the Luau-only package file/byte caps.
 
-inline constexpr std::size_t max_package_manifest_bytes = 32u * 1024u;
-inline constexpr std::size_t max_package_id_bytes = 64u;
 inline constexpr std::size_t max_package_files = 256u;
 inline constexpr std::uintmax_t max_package_bytes = 32ull * 1024ull * 1024ull;
 inline constexpr std::size_t max_package_scan_entries = 1024u;
@@ -45,16 +43,16 @@ struct PackageInfo {
     bool operator==(const PackageInfo&) const = default;
 };
 
-// Parses and validates one package manifest. `error` receives a one-line reason when
-// the manifest is invalid (schema/id/entry/load_order, folder-name match, entry escape,
-// symlinked or missing entry, package file/byte cap).
+// Validates one package through `vise::mod_package::load_package_manifest` and maps
+// it into `PackageInfo`. `error` receives the shared validation reason or the
+// Luau-only per-package file/byte cap failure.
 std::optional<PackageInfo> load_package_manifest(const std::filesystem::path& package_root,
                                                  std::string& error);
 
-// Enumerates immediate `<packages_dir>/*/vise.mod.json` directories, skipping
-// `packages/.disabled`, dot directories and symlinks. Every invalid package produces
-// exactly one `log` line; the rest still load. The result is sorted by
-// `(load_order, id)`.
+// Scans immediate `<packages_dir>/*/vise.mod.json` directories through
+// `vise::mod_package::scan_packages`, skipping `packages/.disabled`, dot directories
+// and symlinks. Every invalid active package produces exactly one `log` line; the
+// rest still load. The result is sorted by `(load_order, id)`.
 std::vector<PackageInfo> discover_packages(
     const std::filesystem::path& packages_dir,
     const std::function<void(std::string_view)>& log = {});
