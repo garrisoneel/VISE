@@ -223,13 +223,13 @@ When upgrading an existing VISE installation in `<runner-bin-dir>`:
    - `plugins/vise-mnk.ini`
    - Any additional path listed in `vise-bundle.json -> preserved_user_files`
 4. **Preserve user content directories unconditionally:**
-   - `packages/` and `packages/.disabled/` (the user mod root: never delete, overwrite, or rewrite a user package; installer-owned package files follow the install-record rule below)
+   - `packages/` and `packages/.disabled/` (the user mod root: never delete, overwrite, or rewrite a user package; no shipped installer writes there in this release, and a future installer-owned file follows the record contract below)
    - `mods/` and `mods/stream/` (never delete or overwrite user assets)
    - `scripts/` (never delete user `.luau` scripts; preserve `scripts/.disabled/`)
    - Third-party plugins in `plugins/` (never delete non-bundled `.asi` files or `plugins/.disabled/`)
 5. **Never touch runner or save files:** runner `.exe`, `SDL3.dll`, `*.toml`, `data/`, `saves/`.
 
-`packages/` is the user mod root, not an installer-managed runtime path. No VISE upgrade creates, moves, or deletes a package directory on its own; only per-file install records may update files under `packages/<id>/`, and only when the installer wrote them.
+`packages/` is the user mod root, not an installer-managed runtime path. No VISE upgrade creates, moves, or deletes a package directory, and no shipped installer writes under `packages/` in this release. An installer that later records package files may update only files it recorded.
 
 ### Clean Enable / Disable Toggle (`xinput1_4.dll` <-> `xinput1_4.dll.off`)
 
@@ -292,8 +292,8 @@ If a launcher passes a top-level runner or launcher folder instead of the exact 
 - When installing in place, the installer uses `SHA256SUMS.txt` and previous install hashes to distinguish shipped files from personal ones. It skips unrecorded files. Only missing README files are created under `mods/`. Uninstall ignores script saves under `scripts/.data/`, mod assets, and paths outside the installer payload even if an old manifest lists them.
 - Reads valid Windows `.vise-manage-manifest.json` records when upgrading or uninstalling a CLI install. The newer record supplies the hash for overlapping files. Uninstall removes both recognized records.
 - Writes `.vise-install-manifest.json` (`schema: "vise.installer_manifest.v1"`, with a SHA-256 per installed file in `file_hashes`) so `/uninstall` removes only VISE-owned files (including `vise-bundle.json`) and prunes VISE subdirectories only when completely empty.
-- Records installer-owned package files under their real per-file paths (`packages/<id>/vise.mod.json`, `packages/<id>/scripts/main.luau`, `packages/<id>/plugins/<name>.asi`, ...) in the same `{path, sha256}` map. The install allowlist must accept `packages/<id>/**` with a strict per-extension allowlist; it must not accept a package path outside `packages/` or one that escapes with `..`, a drive letter, or a symlink.
-- `/uninstall` must **not** remove `packages/` (or `packages/.disabled/`) as user content. It removes only unchanged, recorded VISE-owned package files, puts back package files the installer replaced and backed up, and prunes a package directory only when the install emptied it and no unrecorded files remain. A user package with no install record is never touched, exactly like a user script or third-party plugin.
+- **This release:** `Install-VISE.cmd` and `vise-manage` do not install package payloads. Their allowlists and install manifests cover only flat runtime paths, and neither writes under `packages/`; package installation is launcher-owned. Because every package is outside the installer payload, install, upgrade, and `/uninstall` leave package directories untouched.
+- **Contract for an installer or launcher that adds package support:** record each file it owns under the real per-file path (`packages/<id>/vise.mod.json`, `packages/<id>/scripts/main.luau`, `packages/<id>/plugins/<name>.asi`, ...) in the same `{path, sha256}` map. Accept only `packages/<id>/**` through a strict per-extension allowlist that rejects `..`, absolute paths, drive letters, and symlinks. Replace only unchanged recorded files, back up a user-edited one like an edited script, and on uninstall remove only unchanged recorded files - never an unrecorded package. Prune a package directory only when the install emptied it and no unrecorded files remain.
 - A package is one install transaction: one record, one version, one delete. Do not merge package files into a flat `scripts/<id>.luau` receipt.
 
 For read-only health checks, plugin/script inventories, and log diagnostics in JSON, launchers can also invoke `tools/vise-manage.py doctor --target "<dir>" --json` (see [`docs/installer-cli.md`](installer-cli.md)).

@@ -4,9 +4,18 @@
 
 ## Pictures
 
-`picture_load(path, name?)` decodes a PNG/JPEG/BMP/GIF inside the scripts folder, inserts a texture
-dictionary into the title's TxdStore and returns a 64-bit key that `notice_show`/`hud_show` accept as
-`picture_key`. `picture_release(key)` removes only an entry the bridge inserted.
+`picture_load(path, name?)` decodes a PNG/JPEG/BMP/GIF from the `scripts/` tree or a package's
+`assets/` directory, inserts a texture dictionary into the title's TxdStore and returns a 64-bit key
+that `notice_show`/`hud_show` accept as `picture_key`. `picture_release(key)` removes only an entry
+the bridge inserted.
+
+Accepted paths are a path relative to `scripts/`, an absolute path inside `scripts/`, or a package
+asset. In package scripts, `"@/assets/icon.png"` resolves to `<runner>/packages/<id>/assets/icon.png`
+(`$VISE_ROOT_DIR/packages/<id>/assets/icon.png` on Linux), and the Luau plugin passes that absolute
+path to the bridge. Core accepts only `<packages root>/<id>/assets/<file>`: the target must be a
+regular file, stay inside the packages root after canonicalization, and not escape through a symlink.
+The Luau plugin prefixes picture names with the package id (including explicit names), so two
+packages may both ship `assets/icon.png`.
 
 **Implemented and byte-checked** (still not seen in a game run):
 

@@ -208,8 +208,8 @@ bar at the top. Its tabs may be rows, or:
 
 A sheet scrolls with Up / Down; cards are picked with Left / Right and A calls
 `on_select`; a log shows the chosen filter's entries (the first filter shows
-all). An image is a kit image name or a picture file under the scripts folder;
-`crop = { u1, v1, u2, v2 }` shows part of a picture.
+all). An image is a kit image name, a picture file under the scripts folder, or a package
+`@/assets/...` path; `crop = { u1, v1, u2, v2 }` shows part of a picture.
 
 ## Alerts and questions
 
