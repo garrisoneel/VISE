@@ -115,6 +115,23 @@ public:
         for (const auto& dir : extra_search_dirs)
             add_search_dir(dir);
 
+        // The retry loop is bounded by the libraries it can actually preload,
+        // not a fixed count: a plugin with many independent siblings reveals
+        // one per pass and must be able to drain the whole worklist.
+        std::size_t candidate_count = 0u;
+        for (const auto& dir : search_dirs) {
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                const auto& candidate = it->path();
+                if (std::filesystem::is_symlink(it->symlink_status(ec)))
+                    continue;
+                const auto name = candidate.filename().u8string();
+                if (name.find(u8".so") != std::u8string::npos)
+                    ++candidate_count;
+            }
+        }
+
         const auto try_load = [&](std::string& error) -> void* {
             dlerror();
             void* handle = dlopen(load_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -134,7 +151,7 @@ public:
         module_ = try_load(error);
         if (!module_ && !search_dirs.empty()) {
             std::vector<std::string> errors{error};
-            for (int pass = 0; !module_ && pass < 8; ++pass) {
+            for (std::size_t pass = 0; !module_ && pass <= candidate_count; ++pass) {
                 bool progress = false;
                 for (const auto& dir : search_dirs) {
                     std::error_code ec;
