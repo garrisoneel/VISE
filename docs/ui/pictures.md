@@ -14,11 +14,14 @@ asset. In package scripts, `"@/assets/icon.png"` resolves to `<runner>/packages/
 (`$VISE_ROOT_DIR/packages/<id>/assets/icon.png` on Linux), and the Luau plugin passes that absolute
 path to the bridge. Core accepts only `<packages root>/<id>/assets/<file>`: the target must be a
 regular file, stay inside the packages root after canonicalization, and not escape through a symlink.
-A default picture name is the package id plus the path below `assets/` without its extension
-(`assets/icon.png` -> `<id>/icon`, `assets/ui/icon.png` -> `<id>/ui/icon`), so two packages — or two
-subdirectories — may both ship `icon.png`. A generated name over the dictionary's 255-byte limit is
-replaced with `<id>/<16-hex FNV-1a 64 hash of the full default name>`; deep paths keep working, and
-an explicit `name` (passed through unchanged as the dictionary key) gives you a readable key.
+For a `@/assets/...` path, a default picture name is the package id plus the path below `assets/`
+without its extension (`@/assets/icon.png` -> `<id>/icon`, `@/assets/ui/icon.png` ->
+`<id>/ui/icon`), so two packages — or two subdirectories — may both ship `icon.png`. Any other path
+inside a package uses only the file stem (`<id>/icon`). A generated name over the dictionary's
+255-byte limit is replaced with `<id>/<16-hex FNV-1a 64 hash of the full default name>`; deep paths
+keep working. An explicit `name` is passed through unchanged as the dictionary key; an empty string
+counts as no name and falls back to the bridge's stem-based name (without the package prefix), so pass
+a real name when two packages share a stem.
 
 **Implemented and byte-checked** (still not seen in a game run):
 
