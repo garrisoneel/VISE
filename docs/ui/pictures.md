@@ -16,8 +16,9 @@ path to the bridge. Core accepts only `<packages root>/<id>/assets/<file>`: the 
 regular file, stay inside the packages root after canonicalization, and not escape through a symlink.
 A default picture name is the package id plus the path below `assets/` without its extension
 (`assets/icon.png` -> `<id>/icon`, `assets/ui/icon.png` -> `<id>/ui/icon`), so two packages — or two
-subdirectories — may both ship `icon.png`. An explicit `name` is passed through unchanged as the
-dictionary key.
+subdirectories — may both ship `icon.png`. A generated name over the dictionary's 255-byte limit is
+replaced with `<id>/<16-hex FNV-1a 64 hash of the full default name>`; deep paths keep working, and
+an explicit `name` (passed through unchanged as the dictionary key) gives you a readable key.
 
 **Implemented and byte-checked** (still not seen in a game run):
 

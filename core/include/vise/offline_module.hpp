@@ -166,15 +166,24 @@ public:
                             progress = true;
                         } else if (const char* message = dlerror()) {
                             // The failure names the next missing library; a later
-                            // pass preloads that one, then retries this file.
-                            if (std::find(errors.begin(), errors.end(), message) == errors.end())
+                            // pass preloads that one, then retries this file. A new
+                            // name is progress even when nothing loaded this pass.
+                            if (std::find(errors.begin(), errors.end(), message) == errors.end()) {
                                 errors.emplace_back(message);
+                                progress = true;
+                            }
                         }
                     }
                 }
                 if (!progress)
                     break;
                 module_ = try_load(error);
+                // The retry can name a second direct dependency (libB) that was
+                // not in the initial error; add it for the next pass.
+                if (!module_ && !error.empty() &&
+                    std::find(errors.begin(), errors.end(), error) == errors.end()) {
+                    errors.emplace_back(error);
+                }
             }
         }
         if (!module_)
