@@ -1095,6 +1095,8 @@ using vise::luau::ModuleVersion;
 using vise::luau::ModuleVersions;
 using vise::luau::flat_shadow_key;
 constexpr std::size_t max_watched_modules_per_script = 64;
+// The game's picture dictionary rejects names over this many bytes (game_ui text_max).
+constexpr std::size_t max_picture_name_bytes = 255u;
 
 const char* read_module_file(const std::filesystem::path& path, std::size_t limit,
                              std::string& source)
@@ -7761,6 +7763,21 @@ int Script::gameui_picture_load(lua_State* vm)
                 identity = identity.substr(0u, dot);
             prefixed_name = package->id + "/";
             prefixed_name.append(identity);
+            if (prefixed_name.size() > max_picture_name_bytes) {
+                // Keep a bounded, deterministic key for deep package paths: the
+                // dictionary refuses names over 255 bytes. An explicit name still
+                // wins, and short paths keep the documented readable form.
+                std::uint64_t hash = 14695981039346656037ull;
+                for (const unsigned char byte : prefixed_name) {
+                    hash ^= byte;
+                    hash *= 1099511628211ull;
+                }
+                std::array<char, 20> suffix{};
+                std::snprintf(suffix.data(), suffix.size(), "/%016llx",
+                              static_cast<unsigned long long>(hash));
+                prefixed_name.assign(package->id);
+                prefixed_name.append(suffix.data());
+            }
             name = prefixed_name.c_str();
         }
     }

@@ -6705,6 +6705,9 @@ bool packages_tests()
         CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(host.dispatch_ui(0) == VISE_OK);
+        // A failed Lua assertion inside the HUD is recorded here; dispatch_ui
+        // still returns VISE_OK, so the test must check the counter itself.
+        CHECK(host.logs.ui_failures == 0u);
 
         const auto count_info = [&host](std::string_view needle) {
             return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
@@ -6761,6 +6764,31 @@ bool packages_tests()
         CHECK(std::filesystem::path(picture.path) == expected_sub);
         CHECK(std::filesystem::path(calls.drawn) == expected_icon);
         CHECK(std::filesystem::path(calls.font) == expected_font);
+
+#ifndef _WIN32
+        // A generated default name stays inside the bridge's 255-byte limit.
+        // (Skipped on Windows: the deep fixture path may exceed MAX_PATH.)
+        {
+            const std::string deep_segment(85, 'd');
+            const auto deep_asset = packages / "asset_pkg" / "assets" / deep_segment /
+                                    deep_segment / deep_segment / "icon.png";
+            CHECK(write_text_file(deep_asset, "png"));
+            const std::string deep_alias = "@/assets/" + deep_segment + "/" + deep_segment +
+                                           "/" + deep_segment + "/icon.png";
+            CHECK(write_text_file(packages / "asset_pkg" / "scripts/main.luau",
+                                  "assert(type(vise.gameui.picture_load(\"" + deep_alias +
+                                      "\")) == \"string\")\n"
+                                      "vise.log(\"deep asset loaded\")\n"));
+            CHECK(host.core.dispatch(0.25) == VISE_OK &&
+                  host.core.dispatch(0.25) == VISE_OK);
+            CHECK(count_info("deep asset loaded") == 1u);
+            CHECK(picture.names.size() == 4u);
+            if (picture.names.size() == 4u) {
+                CHECK(picture.names.back().size() <= 255u);
+                CHECK(picture.names.back().starts_with("asset_pkg/"));
+            }
+        }
+#endif
 
         // Asset edits do not reload: the poll reads only .luau files.
         CHECK(write_text_file(packages / "vise_fixture" / "assets" / "icon.png", "changed"));

@@ -155,8 +155,9 @@ Inside a package entry:
   `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font` and
   `vise.audio.play*`. The plugin passes the resolved absolute path, builds a
   default `picture_load` name from the package id plus the path below `assets/`
-  (`assets/ui/icon.png` -> `<id>/ui/icon`), and passes an explicit name through
-  unchanged so `joaat(name)` matches the dictionary key.
+  (`assets/ui/icon.png` -> `<id>/ui/icon`), shortens a generated name over the
+  dictionary's 255-byte limit to `<id>/<16-hex FNV-1a hash>`, and passes an
+  explicit name through unchanged so `joaat(name)` matches the dictionary key.
 
 Hot reload watches the entry plus every `scripts/lib/**/*.luau` file with the
 same 250 ms two-snapshot and last-good rules as flat scripts. Any module edit
