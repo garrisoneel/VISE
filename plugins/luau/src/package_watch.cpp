@@ -292,154 +292,102 @@ PackageWatch::PackageWatch(std::filesystem::path packages_dir, std::size_t max_s
 
 const std::set<std::u8string>& PackageWatch::oversized() const noexcept
 {
-    static const std::set<std::u8string> none;
-    return observed_ ? observed_->oversized : none;
+    return snapshot_.oversized;
 }
 
-std::optional<PackageSnapshot> PackageWatch::read_snapshot()
+bool PackageWatch::read_packages(std::vector<PackageRead>& reads)
 {
     unavailable_ = true;
     if (!is_plain_directory(directory_))
-        return std::nullopt;
+        return false;
     unavailable_ = false;
 
-    const auto previous_for = [this](const std::u8string& key) -> const PackageScriptSource* {
-        if (!observed_)
-            return nullptr;
-        for (const auto& item : observed_->scripts) {
-            if (identity(item.package) == key)
-                return &item;
-        }
-        return nullptr;
-    };
-
-    PackageSnapshot snapshot;
+    reads.clear();
+    reads.reserve(packages_.size());
     std::string contents;
     for (const PackageInfo& package : packages_) {
-        const std::u8string key = identity(package);
+        PackageRead read{};
+        read.key = identity(package);
+        read.id = package.id;
+        read.root = package.root;
 
         // Re-walk the entry path on every poll: discovery checked the parent
         // directories once, and one of them can be replaced by a link later.
         std::vector<std::string_view> entry_segments;
         std::filesystem::path entry_path;
-        if (!split_relative_segments(package.entry, entry_segments) ||
-            !plain_contained_file(package.root, entry_segments, entry_path) ||
-            !contained_under(package.root, entry_path)) {
-            continue; // removed, unreadable or no longer contained
-        }
-        if (!read_file_prefix(entry_path, max_source_bytes_, contents))
-            continue; // removed or unreadable: the running version is unloaded
-        if (contents.size() > max_source_bytes_) {
-            snapshot.oversized.insert(key);
-            continue;
-        }
-
-        PackageScriptSource item;
-        item.package = package;
-        item.source = contents;
-
-        const std::filesystem::path lib = package.root / "scripts" / "lib";
-        if (is_plain_directory(lib)) {
-            std::error_code ec;
-            std::filesystem::recursive_directory_iterator it(
-                lib, std::filesystem::directory_options::skip_permission_denied, ec), end;
-            std::size_t scanned = 0u;
-            bool complete = true;
-            for (; !ec && it != end; it.increment(ec)) {
-                if (++scanned > vise::mod_package::max_package_scan_entries) {
-                    complete = false;
-                    break;
-                }
-                const auto status = it->symlink_status(ec);
-                if (ec) {
-                    complete = false;
-                    break;
-                }
-                if (vise::mod_package::is_link_or_reparse_point(it->path())) {
-                    if (std::filesystem::is_directory(it->status(ec)) && !ec)
-                        it.disable_recursion_pending();
-                    continue;
-                }
-                if (!std::filesystem::is_regular_file(status) ||
-                    lowercase_extension(it->path()) != ".luau") {
-                    continue;
-                }
-                const std::filesystem::path rel = it->path().lexically_relative(lib);
-                std::string module_key = path_text(rel);
-                const std::size_t dot = module_key.rfind('.');
-                if (dot != std::string::npos)
-                    module_key.resize(dot);
-                std::replace(module_key.begin(), module_key.end(), '\\', '/');
-
-                std::string module_source;
-                if (!read_file_prefix(it->path(), max_source_bytes_, module_source)) {
-                    item.modules.insert_or_assign(std::move(module_key), std::nullopt);
-                    continue;
-                }
-                std::size_t version = 0u;
-                if (module_source.size() > max_source_bytes_) {
-                    // Oversized modules never load; hashing the bounded prefix still
-                    // notices a shrink or an edit so the entry retries.
-                    version = std::hash<std::string>{}(module_source);
-                    version ^= static_cast<std::size_t>(module_source.size()) +
-                               0x9e3779b97f4a7c15ull;
-                } else {
-                    version = std::hash<std::string>{}(module_source);
-                }
-                item.modules.insert_or_assign(std::move(module_key), version);
-            }
-            if (ec || !complete)
-                snapshot.complete = false;
-        }
-
-        // The whole-package caps apply to hot changes too: startup rejects an
-        // over-cap package, and an edit that grows one past the limits must not
-        // be loaded. The last good version keeps running until it recovers.
-        const auto* previous = previous_for(key);
-        const bool changed =
-            previous == nullptr || previous->source != item.source ||
-            previous->modules != item.modules || previous->package != item.package;
-        if (changed) {
-            auto rejection = cap_rejected_.find(key);
-            const bool known_rejection =
-                rejection != cap_rejected_.end() && rejection->second.source == item.source &&
-                rejection->second.modules == item.modules;
-            std::string cap_error;
-            bool over_caps = false;
-            if (known_rejection) {
-                over_caps = true;
-                // Re-check an unchanged over-cap package now and then. Deleting
-                // unrelated files brings it back within the caps, and the
-                // pending edit can then load on the next complete snapshot.
-                if (++rejection->second.checks % 8u == 0u) {
-                    if (vise::mod_package::package_within_caps(package.root, cap_error)) {
-                        cap_rejected_.erase(rejection);
-                        over_caps = false;
-                    }
-                }
-            } else if (!vise::mod_package::package_within_caps(package.root, cap_error)) {
-                over_caps = true;
-                cap_rejected_.insert_or_assign(key, CapRejection{item.source, item.modules});
-                if (log_) {
-                    log_("Luau package '" + package.id + "' " +
-                         (previous ? "not reloaded: " : "not loaded: ") + cap_error +
-                         (previous ? "; its last working version keeps running" :
-                                     "; package contents stay unloaded"));
-                }
+        const bool entry_ok =
+            split_relative_segments(package.entry, entry_segments) &&
+            plain_contained_file(package.root, entry_segments, entry_path) &&
+            contained_under(package.root, entry_path);
+        if (entry_ok && read_file_prefix(entry_path, max_source_bytes_, contents)) {
+            if (contents.size() > max_source_bytes_) {
+                read.state.oversized = true;
             } else {
-                cap_rejected_.erase(key);
-            }
-            if (over_caps) {
-                if (previous == nullptr)
-                    continue;
-                item.source = previous->source;
-                item.modules = previous->modules;
+                PackageScriptSource item;
+                item.package = package;
+                item.source = contents;
+
+                bool complete = true;
+                const std::filesystem::path lib = package.root / "scripts" / "lib";
+                if (is_plain_directory(lib)) {
+                    std::error_code ec;
+                    std::filesystem::recursive_directory_iterator it(
+                        lib, std::filesystem::directory_options::skip_permission_denied, ec),
+                        end;
+                    std::size_t scanned = 0u;
+                    for (; !ec && it != end; it.increment(ec)) {
+                        if (++scanned > vise::mod_package::max_package_scan_entries) {
+                            complete = false;
+                            break;
+                        }
+                        const auto status = it->symlink_status(ec);
+                        if (ec) {
+                            complete = false;
+                            break;
+                        }
+                        if (vise::mod_package::is_link_or_reparse_point(it->path())) {
+                            if (std::filesystem::is_directory(it->status(ec)) && !ec)
+                                it.disable_recursion_pending();
+                            continue;
+                        }
+                        if (!std::filesystem::is_regular_file(status) ||
+                            lowercase_extension(it->path()) != ".luau") {
+                            continue;
+                        }
+                        const std::filesystem::path rel = it->path().lexically_relative(lib);
+                        std::string module_key = path_text(rel);
+                        const std::size_t dot = module_key.rfind('.');
+                        if (dot != std::string::npos)
+                            module_key.resize(dot);
+                        std::replace(module_key.begin(), module_key.end(), '\\', '/');
+
+                        std::string module_source;
+                        if (!read_file_prefix(it->path(), max_source_bytes_, module_source)) {
+                            item.modules.insert_or_assign(std::move(module_key), std::nullopt);
+                            continue;
+                        }
+                        std::size_t version = 0u;
+                        if (module_source.size() > max_source_bytes_) {
+                            // Oversized modules never load; hashing the bounded prefix still
+                            // notices a shrink or an edit so the entry retries.
+                            version = std::hash<std::string>{}(module_source);
+                            version ^= static_cast<std::size_t>(module_source.size()) +
+                                       0x9e3779b97f4a7c15ull;
+                        } else {
+                            version = std::hash<std::string>{}(module_source);
+                        }
+                        item.modules.insert_or_assign(std::move(module_key), version);
+                    }
+                    if (ec || !complete)
+                        read.complete = false;
+                }
+                if (read.complete)
+                    read.state.item = std::move(item);
             }
         }
-
-        snapshot.scripts.push_back(std::move(item));
+        reads.push_back(std::move(read));
     }
-    return snapshot;
+    return true;
 }
 
 const PackageSnapshot* PackageWatch::poll(double seconds, bool include_unchanged)
@@ -450,31 +398,96 @@ const PackageSnapshot* PackageWatch::poll(double seconds, bool include_unchanged
         return nullptr;
     until_poll_ = poll_seconds;
 
-    auto next = read_snapshot();
-    if (!next) {
-        observed_.reset();
+    std::vector<PackageRead> reads;
+    if (!read_packages(reads)) {
+        pending_states_.clear();
         pending_ = false;
         return nullptr;
     }
-    if (!next->complete) {
-        // A partial module walk cannot prove that no module changed; keep the
-        // last complete version so its edits still trigger a reload later.
-        if (!incomplete_reported_ && log_) {
-            log_("Luau package scan incomplete (entry limit or read error); keeping the last "
-                 "known package versions");
-            incomplete_reported_ = true;
+
+    std::set<std::u8string> cap_rejected;
+    for (auto& read : reads) {
+        if (!read.complete) {
+            // An incomplete module walk cannot prove that no module changed.
+            // Keep this package's published state and restart its confirmation;
+            // other packages continue independently.
+            pending_states_.erase(read.key);
+            if (incomplete_reported_.insert(read.key).second && log_) {
+                log_("Luau package '" + read.id + "' scan incomplete (entry limit or read "
+                     "error); keeping the last known version");
+            }
+            cap_rejected.insert(read.key);
+            continue;
         }
-        return nullptr;
-    }
-    incomplete_reported_ = false;
-    if (!observed_ || *observed_ != *next) {
-        observed_ = std::move(next);
+        incomplete_reported_.erase(read.key);
+
+        if (read.state.item.has_value()) {
+            std::string cap_error;
+            if (!vise::mod_package::package_within_caps(read.root, cap_error)) {
+                read.over_caps = true;
+                read.cap_error = std::move(cap_error);
+            }
+        }
+        if (read.over_caps) {
+            // The current files are over the shared caps: keep the last
+            // published state (never an unconfirmed pending candidate) and
+            // invalidate any pending update.
+            cap_rejected.insert(read.key);
+            pending_states_.erase(read.key);
+            const auto published_it = published_states_.find(read.key);
+            const bool has_published_item =
+                published_it != published_states_.end() && published_it->second.item.has_value();
+            const auto logged = cap_reported_.find(read.key);
+            if (logged == cap_reported_.end() || logged->second != read.cap_error) {
+                if (log_) {
+                    log_("Luau package '" + read.id + "' " +
+                         (has_published_item ? "not reloaded: " : "not loaded: ") +
+                         read.cap_error +
+                         (has_published_item ? "; its last working version keeps running" :
+                                               "; package contents stay unloaded"));
+                }
+                cap_reported_.insert_or_assign(read.key, read.cap_error);
+            }
+            continue;
+        }
+        cap_reported_.erase(read.key);
+
+        PackageState published_state;
+        if (const auto published_it = published_states_.find(read.key);
+            published_it != published_states_.end()) {
+            published_state = published_it->second;
+        }
+        if (read.state == published_state) {
+            pending_states_.erase(read.key);
+            continue;
+        }
+        const auto pending_it = pending_states_.find(read.key);
+        if (pending_it == pending_states_.end() || !(pending_it->second == read.state)) {
+            pending_states_.insert_or_assign(read.key, read.state);
+            continue;
+        }
+        pending_states_.erase(pending_it);
+        published_states_.insert_or_assign(read.key, std::move(read.state));
         pending_ = true;
-        return nullptr;
     }
+
+    PackageSnapshot snapshot;
+    snapshot.cap_rejected = std::move(cap_rejected);
+    for (const auto& package : packages_) {
+        const auto key = identity(package);
+        const auto it = published_states_.find(key);
+        if (it == published_states_.end())
+            continue;
+        if (it->second.item)
+            snapshot.scripts.push_back(*it->second.item);
+        else if (it->second.oversized)
+            snapshot.oversized.insert(key);
+    }
+    snapshot_ = std::move(snapshot);
+
     if (!std::exchange(pending_, false) && !include_unchanged)
         return nullptr;
-    return &*observed_;
+    return &snapshot_;
 }
 
 } // namespace vise::luau

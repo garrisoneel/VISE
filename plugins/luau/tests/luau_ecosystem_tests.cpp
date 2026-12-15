@@ -6799,12 +6799,20 @@ bool packages_tests()
         // (Skipped on Windows: the deep fixture path may exceed MAX_PATH.)
         {
             const std::size_t before = picture.names.size();
-            const std::string deep_segment(85, 'd');
-            const auto deep_asset = packages / "asset_pkg" / "assets" / deep_segment /
-                                    deep_segment / deep_segment / "icon.png";
+            // 12 x 80 bytes: the generated name is far past 255 bytes and the
+            // resolved absolute path can pass 1024 bytes while the @/ input stays
+            // within its 1024-byte relative limit.
+            const std::string deep_segment(80, 'd');
+            std::filesystem::path deep_asset = packages / "asset_pkg" / "assets";
+            std::string deep_alias = "@/assets";
+            for (int i = 0; i < 12; ++i) {
+                deep_asset /= deep_segment;
+                deep_alias += "/" + deep_segment;
+            }
+            deep_asset /= "icon.png";
+            deep_alias += "/icon.png";
+            CHECK(deep_alias.size() <= 1024u);
             CHECK(write_text_file(deep_asset, "png"));
-            const std::string deep_alias = "@/assets/" + deep_segment + "/" + deep_segment +
-                                           "/" + deep_segment + "/icon.png";
             CHECK(write_text_file(packages / "asset_pkg" / "scripts/main.luau",
                                   "assert(type(vise.gameui.picture_load(\"" + deep_alias +
                                       "\")) == \"string\")\n"
@@ -7211,6 +7219,242 @@ bool packages_tests()
         CHECK(write_text_file(scripts / "lib/shared.luau", "return { n = 2 }\n"));
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
         CHECK(info_count("budget shared 2") == 1u);
+        host.plugin.stop();
+    }
+
+    // 9. PackageWatch unit behavior: per-package incomplete scans, cap rechecks,
+    //    last-published rollback, and debounce restart after incomplete reads.
+    {
+        const auto source_for = [](const vise::luau::PackageSnapshot* snap,
+                                   const std::u8string& key) {
+            if (!snap)
+                return std::string{};
+            for (const auto& item : snap->scripts) {
+                if (vise::luau::PackageWatch::identity(item.package) == key)
+                    return item.source;
+            }
+            return std::string{};
+        };
+#ifndef _WIN32
+        {
+            TempDir root("package-watch-incomplete");
+            CHECK(!root.path.empty());
+            const auto packages = root.path / "packages";
+            for (const char* id : {"pkg_a", "pkg_b"}) {
+                const auto pkg = packages / id;
+                CHECK(write_text_file(pkg / "vise.mod.json",
+                                      std::string("{\"schema\":\"vise.mod.v1\",\"id\":\"") +
+                                          id + "\",\"entry\":\"scripts/main.luau\"}"));
+                CHECK(write_text_file(pkg / "scripts/main.luau", "return 1\n"));
+                CHECK(write_text_file(pkg / "scripts/lib/mod.luau", "return 1\n"));
+            }
+            vise::luau::PackageWatch watch(packages, vise::luau::default_max_source_bytes);
+            CHECK(watch.poll(0.25, true) != nullptr);
+            const auto* initial = watch.poll(0.25, true);
+            CHECK(initial != nullptr && initial->scripts.size() == 2u);
+            const std::u8string key_a = u8"pkg_a/scripts/main.luau";
+            const std::u8string key_b = u8"pkg_b/scripts/main.luau";
+            CHECK(source_for(initial, key_a) == "return 1\n");
+
+            // A has a pending edit, then its module walk becomes incomplete.
+            CHECK(write_text_file(packages / "pkg_a" / "scripts" / "main.luau", "return 2\n"));
+            CHECK(watch.poll(0.25, true) != nullptr);
+            const auto extras = packages / "pkg_a" / "scripts" / "lib" / "extras";
+            for (int i = 0; i < 1024; ++i) {
+                CHECK(write_text_file(extras / ("f" + std::to_string(i) + ".luau"), "return {}\n"));
+            }
+            CHECK(watch.poll(0.25, true) != nullptr);
+            // B's edit still confirms while A is incomplete; A keeps its old state.
+            CHECK(write_text_file(packages / "pkg_b" / "scripts" / "main.luau", "return 22\n"));
+            CHECK(watch.poll(0.25, true) != nullptr);
+            const auto* snap = watch.poll(0.25, true);
+            CHECK(snap != nullptr);
+            if (snap) {
+                CHECK(source_for(snap, key_a) == "return 1\n");
+                CHECK(source_for(snap, key_b) == "return 22\n");
+                CHECK(snap->cap_rejected.contains(key_a));
+                CHECK(!snap->cap_rejected.contains(key_b));
+            }
+            // Recovery: the pre-incomplete pending edit must not publish on the
+            // first complete read; two matching reads are required again.
+            std::error_code rm_ec;
+            std::filesystem::remove_all(extras, rm_ec);
+            CHECK(!rm_ec);
+            const auto* first_complete = watch.poll(0.25, true);
+            CHECK(first_complete != nullptr);
+            if (first_complete)
+                CHECK(source_for(first_complete, key_a) == "return 1\n");
+            const auto* second_complete = watch.poll(0.25, true);
+            CHECK(second_complete != nullptr);
+            if (second_complete) {
+                CHECK(source_for(second_complete, key_a) == "return 2\n");
+                CHECK(!second_complete->cap_rejected.contains(key_a));
+            }
+        }
+#endif
+        {
+            TempDir root("package-watch-caps");
+            CHECK(!root.path.empty());
+            const auto packages = root.path / "packages";
+            const auto pkg = packages / "pkg_c";
+            CHECK(write_text_file(pkg / "vise.mod.json",
+                                  "{\"schema\":\"vise.mod.v1\",\"id\":\"pkg_c\","
+                                  "\"entry\":\"scripts/main.luau\"}"));
+            CHECK(write_text_file(pkg / "scripts/main.luau", "return 1\n"));
+            vise::luau::PackageWatch watch(packages, vise::luau::default_max_source_bytes);
+            CHECK(watch.poll(0.25, true) != nullptr);
+            const auto* first = watch.poll(0.25, true);
+            CHECK(first != nullptr);
+            const std::u8string key = u8"pkg_c/scripts/main.luau";
+            CHECK(source_for(first, key) == "return 1\n");
+
+            // B is observed once, then unrelated files push the package past the cap.
+            CHECK(write_text_file(pkg / "scripts/main.luau", "return 2\n"));
+            CHECK(watch.poll(0.25, true) != nullptr);
+            const auto bulk = pkg / "bulk";
+            for (int i = 0; i < 260; ++i) {
+                CHECK(write_text_file(bulk / ("f" + std::to_string(i) + ".bin"), "x"));
+            }
+            const auto* capped = watch.poll(0.25, true);
+            CHECK(capped != nullptr);
+            if (capped) {
+                CHECK(capped->cap_rejected.contains(key));
+                CHECK(source_for(capped, key) == "return 1\n");
+            }
+            // A different over-cap edit must not roll back to unconfirmed B.
+            CHECK(write_text_file(pkg / "scripts/main.luau", "return 3\n"));
+            const auto* capped2 = watch.poll(0.25, true);
+            CHECK(capped2 != nullptr);
+            if (capped2) {
+                CHECK(capped2->cap_rejected.contains(key));
+                CHECK(source_for(capped2, key) == "return 1\n");
+            }
+            // Back within caps: two matching complete reads publish the edit.
+            std::error_code rm_ec;
+            std::filesystem::remove_all(bulk, rm_ec);
+            CHECK(!rm_ec);
+            const auto* pending_done = watch.poll(0.25, true);
+            CHECK(pending_done != nullptr);
+            if (pending_done)
+                CHECK(source_for(pending_done, key) == "return 1\n");
+            const auto* published = watch.poll(0.25, true);
+            CHECK(published != nullptr);
+            if (published) {
+                CHECK(source_for(published, key) == "return 3\n");
+                CHECK(!published->cap_rejected.contains(key));
+            }
+        }
+    }
+
+    // 10. A package over the shared caps keeps its last working VM even when a
+    //     shared-module edit would otherwise reload it with rejected local code.
+    {
+        TempDir root("packages-cap-block");
+        CHECK(!root.path.empty());
+        const auto scripts = root.path / "scripts";
+        std::filesystem::create_directories(scripts);
+        CHECK(write_text_file(scripts / "lib/shared.luau", "return { v = 1 }\n"));
+        const auto package = root.path / "packages" / "cap_pkg";
+        CHECK(write_text_file(package / "vise.mod.json",
+                              "{\"schema\":\"vise.mod.v1\",\"id\":\"cap_pkg\","
+                              "\"entry\":\"scripts/main.luau\"}"));
+        CHECK(write_text_file(package / "scripts/lib/core.luau", "return { v = 1 }\n"));
+        CHECK(write_text_file(package / "scripts/main.luau", R"(
+            local core = require("@/core")
+            local shared = require("shared")
+            vise.log("cap loaded " .. tostring(core.v) .. " " .. tostring(shared.v))
+            vise.on_tick(function() vise.log("cap tick") end)
+        )"));
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        const auto has_info = [&host](std::string_view needle) {
+            return std::any_of(host.logs.infos.begin(), host.logs.infos.end(),
+                               [needle](const std::string& line) {
+                                   return line.find(needle) != std::string::npos;
+                               });
+        };
+        const auto count_info = [&host](std::string_view needle) {
+            return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
+                                 [needle](const std::string& line) {
+                                     return line.find(needle) != std::string::npos;
+                                 });
+        };
+        CHECK(count_info("cap loaded 1 1") == 1u);
+        const auto ticks_before = count_info("cap tick");
+
+        // Local module, shared module and over-cap growth together: the shared
+        // edit must not install the rejected local module.
+        CHECK(write_text_file(package / "scripts/lib/core.luau", "return { v = 2 }\n"));
+        CHECK(write_text_file(scripts / "lib/shared.luau", "return { v = 2 }\n"));
+        const auto bulk = package / "bulk";
+        for (int i = 0; i < 300; ++i) {
+            CHECK(write_text_file(bulk / ("f" + std::to_string(i) + ".bin"), "x"));
+        }
+        for (int i = 0; i < 4; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(count_info("cap loaded ") == 1u);
+        CHECK(!has_info("cap loaded 2 2"));
+        CHECK(count_info("cap tick") > ticks_before);
+
+        std::error_code rm_ec;
+        std::filesystem::remove_all(bulk, rm_ec);
+        CHECK(!rm_ec);
+        for (int i = 0; i < 8; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info("cap loaded 2 2"));
+        host.plugin.stop();
+    }
+
+    // 11. A rejected candidate whose shared import is being repaired is debounced:
+    //     a transient helper write must not replace the running version, while a
+    //     stable repair retries on the second matching read.
+    {
+        TempDir root("packages-rejected-shared-repair");
+        CHECK(!root.path.empty());
+        const auto scripts = root.path / "scripts";
+        std::filesystem::create_directories(scripts);
+        CHECK(write_text_file(scripts / "lib/shared.luau", "return { n = 1 }\n"));
+        const auto package = root.path / "packages" / "rej_pkg";
+        CHECK(write_text_file(package / "vise.mod.json",
+                              "{\"schema\":\"vise.mod.v1\",\"id\":\"rej_pkg\","
+                              "\"entry\":\"scripts/main.luau\"}"));
+        CHECK(write_text_file(package / "scripts/main.luau", R"(
+            local shared = require("shared")
+            vise.log("rej loaded 1" .. tostring(shared.n))
+        )"));
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        const auto has_info = [&host](std::string_view needle) {
+            return std::any_of(host.logs.infos.begin(), host.logs.infos.end(),
+                               [needle](const std::string& line) {
+                                   return line.find(needle) != std::string::npos;
+                               });
+        };
+        CHECK(has_info("rej loaded 11"));
+
+        CHECK(write_text_file(package / "scripts/main.luau", R"(
+            local helper = require("helper")
+            local shared = require("shared")
+            vise.log("rej loaded 2 " .. helper.v .. tostring(shared.n))
+        )"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 1u);
+        CHECK(!has_info("rej loaded 2"));
+
+        // First helper write observed once, then replaced by a different transient write.
+        CHECK(write_text_file(scripts / "lib/helper.luau", "return { v = 'a' }\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(!has_info("rej loaded 2"));
+        CHECK(write_text_file(scripts / "lib/helper.luau", "return { v = 'b' }\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(!has_info("rej loaded 2"));
+        // Stable 'b' on the next read retries the rejected candidate.
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info("rej loaded 2 b1"));
         host.plugin.stop();
     }
 

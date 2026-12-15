@@ -5304,11 +5304,19 @@ struct Runtime {
             return shared;
         };
         std::string shared_buffer;
+        // Several packages may import the same shared module: cache its
+        // fingerprint for the duration of this poll only.
+        ModuleVersions shared_current;
         auto shared_version = [&](const std::string& key) {
-            ModuleVersion current;
-            if (!read_module(directory->directory(), key, limits.max_source_bytes, shared_buffer))
-                current = std::hash<std::string>{}(shared_buffer);
-            return current;
+            auto [it, inserted] = shared_current.try_emplace(key);
+            if (inserted) {
+                ModuleVersion current;
+                if (!read_module(directory->directory(), key, limits.max_source_bytes,
+                                 shared_buffer))
+                    current = std::hash<std::string>{}(shared_buffer);
+                it->second = current;
+            }
+            return it->second;
         };
         auto shared_matches = [&](const ModuleVersions& deps) {
             for (const auto& [key, version] : deps) {
@@ -5368,6 +5376,13 @@ struct Runtime {
             const std::u8string key = vise::luau::PackageWatch::identity(item.package);
             auto& entry = watched[key];
             entry.package = item.package;
+            // The watcher defers a package whose current files fail the caps or
+            // cannot be scanned completely: keep the last working VM untouched.
+            if (snapshot->cap_rejected.contains(key)) {
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
+                continue;
+            }
             const bool running = entry.active && entry.loaded_source == item.source;
             const bool rejected_edit = entry.rejected_source == item.source;
             // Shared modules can be first required from on_tick, after load, so
@@ -5381,28 +5396,47 @@ struct Runtime {
                 entry.rejected_shared.clear();
                 entry.pending_modules.clear();
                 entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
                 continue;
             }
             if (rejected_edit && entry.rejected_modules == item.modules &&
                 shared_matches(entry.rejected_shared)) {
                 entry.pending_modules.clear();
                 entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
                 continue;
             }
             entry.pending_modules.clear();
 
-            // A shared-module edit needs the same second matching observation as
-            // a flat consumer, so an editor's transient write cannot reload.
+            // A shared-module change needs the same second matching observation as
+            // a flat consumer, for both the running VM and a rejected candidate
+            // whose shared repair is being retried.
             if (running && entry.loaded_modules == item.modules) {
                 ModuleVersions observed;
                 for (const auto& [name, version] : live_shared)
                     observed.emplace(name, shared_version(name));
                 if (entry.pending_shared != observed) {
                     entry.pending_shared = std::move(observed);
+                    entry.pending_rejected_shared.clear();
                     continue;
                 }
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
+            } else if (rejected_edit && entry.rejected_modules == item.modules) {
+                ModuleVersions observed;
+                for (const auto& [name, version] : entry.rejected_shared)
+                    observed.emplace(name, shared_version(name));
+                if (entry.pending_rejected_shared != observed) {
+                    entry.pending_rejected_shared = std::move(observed);
+                    entry.pending_shared.clear();
+                    continue;
+                }
+                entry.pending_rejected_shared.clear();
+                entry.pending_shared.clear();
+            } else {
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
             }
-            entry.pending_shared.clear();
 
             if (!entry.active &&
                 active_script_count() - oversized_active_count() >= limits.max_scripts) {
@@ -5430,10 +5464,14 @@ struct Runtime {
                 entry.rejected_source.reset();
                 entry.rejected_modules.clear();
                 entry.rejected_shared.clear();
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
             } else {
                 entry.rejected_source = item.source;
-                entry.rejected_modules = item.modules;
+                entry.rejected_modules = compiled_module_versions(item.modules, candidate_modules);
                 entry.rejected_shared = shared_dependencies(candidate_modules);
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
             }
         }
         report_package_oversized(oversized);
@@ -5554,6 +5592,7 @@ struct Runtime {
         // module version map is the dependency set.
         ModuleVersions loaded_modules;
         ModuleVersions pending_shared;
+        ModuleVersions pending_rejected_shared;
         ModuleVersions rejected_shared;
         std::optional<vise::luau::PackageInfo> package;
         std::unique_ptr<Script> active;

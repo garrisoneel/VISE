@@ -74,9 +74,10 @@ struct PackageSnapshot {
     std::vector<PackageScriptSource> scripts;
     // Entry identities (`<id>/<entry>`) whose entry file is over max_source_bytes.
     std::set<std::u8string> oversized;
-    // False when a module walk stopped at the entry limit or on an iterator
-    // error. Such a snapshot is never published as a new version.
-    bool complete = true;
+    // Entry identities whose current files fail the shared caps or whose module
+    // tree could not be scanned completely. The runtime keeps the last working VM
+    // and defers reloading the package until this clears.
+    std::set<std::u8string> cap_rejected;
 
     bool operator==(const PackageSnapshot&) const = default;
 };
@@ -108,28 +109,41 @@ public:
     static std::u8string identity(const PackageInfo& package);
 
 private:
-    std::optional<PackageSnapshot> read_snapshot();
+    // One package's published/pending state: a live entry under the source
+    // limit, an oversized entry, or absent (both empty).
+    struct PackageState {
+        std::optional<PackageScriptSource> item;
+        bool oversized = false;
 
-    struct CapRejection {
-        std::string source;
-        ModuleVersions modules;
-        // Re-check an unchanged rejection occasionally: deleting unrelated
-        // files can bring the package back within the caps.
-        std::uint64_t checks = 0u;
+        bool operator==(const PackageState&) const = default;
     };
+
+    struct PackageRead {
+        std::u8string key;
+        std::string id;
+        std::filesystem::path root;
+        PackageState state;
+        bool complete = true;
+        bool over_caps = false;
+        std::string cap_error;
+    };
+
+    bool read_packages(std::vector<PackageRead>& reads);
 
     std::filesystem::path directory_;
     std::size_t max_source_bytes_ = default_max_source_bytes;
     Log log_;
     std::vector<PackageInfo> packages_;
-    std::optional<PackageSnapshot> observed_;
-    // Hot changes that grew a package past the shared caps; the last good
-    // version keeps running until the package returns within the limits.
-    std::map<std::u8string, CapRejection> cap_rejected_;
+    // Confirmed per-package states and the candidate awaiting a second matching read.
+    std::map<std::u8string, PackageState> published_states_;
+    std::map<std::u8string, PackageState> pending_states_;
+    // Over-cap error already logged per package, and incomplete-scan warnings already logged.
+    std::map<std::u8string, std::string> cap_reported_;
+    std::set<std::u8string> incomplete_reported_;
+    PackageSnapshot snapshot_;
     double until_poll_ = 0;
     bool pending_ = false;
     bool unavailable_ = false;
-    bool incomplete_reported_ = false;
 };
 
 } // namespace vise::luau

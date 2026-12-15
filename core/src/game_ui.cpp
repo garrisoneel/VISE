@@ -1003,7 +1003,8 @@ bool read_text(const char* source, std::string& out) noexcept
 
 struct PathProbe {
     const char* source = nullptr;
-    std::array<char, 1024> bytes{};
+    // Longest absolute package asset path the resolver accepts, plus its NUL.
+    std::array<char, vise::core::kMaxAssetPathBytes + 1u> bytes{};
     std::size_t length = 0u;
     bool terminated = false;
 };
