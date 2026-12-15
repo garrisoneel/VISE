@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **One-folder package core (`core/include/vise/mod_package.hpp`):** header-only `vise.mod.v1` manifest parser/validator and `packages/*/vise.mod.json` discovery (including `packages/.disabled/`), shared by core and the Luau plugin. Core now loads manifest-listed package plugins after the flat `plugins/` scan in `(load_order, id, path)` order, rejects nested bridge filenames, gives a package native file precedence over a flat copy of the same filename, and puts the runner root plus the package plugin directory on the native dependency search path.
+- **Package picture assets (`picture_load`, DX12 overlay):** core UI picture validation and `vise.ui.draw_image`/font resolution now accept absolute paths under `<runner>/packages/<id>/assets/` in addition to the existing flat `scripts/` containment, with the same canonical-containment and symlink rules. Flat behavior is unchanged.
+
+### Changed
+
+- **Package picture names:** an explicit `picture_load` name from a package entry is passed through unchanged, so `joaat(name)` still matches the texture dictionary; a generated default name is the package id plus the path below `assets/` for `@/assets/...` inputs (other package paths use the file stem), and a generated name over the bridge's 255-byte limit becomes `<id>/<16-hex FNV-1a hash>`, so subdirectories and deep paths cannot collide.
+- **Package limits and paths:** flat scripts and packages share `max_scripts` (including the oversized-retention path, and rejected candidates no longer push out a running version), flat-vs-package shadowing folds case on Windows and shadowed copies no longer count toward the flat limit, package module parents are revalidated on every poll, and `@/` assets must stay under `assets/`.
+- **Package watch and native hardening:** `scripts_dir` now selects the same `packages` root in core, the Luau watcher and the asset roots; hot package edits re-check the 256-file/32-MiB caps and incomplete module walks are never published as a version; manifest path fields must be valid UTF-8 and one malformed package cannot fail the scan; package natives stay out of the flat plugin watcher, declared exclusions persist during native watch, and package natives are restart-scoped for explicit reloads.
+
+### Fixed
+
+- **Package contract hardening (`core/include/vise/mod_package.hpp`, `PluginManager`):** a missing declared package plugin no longer invalidates the package (native loading skips it with one warning); a symlinked/junction `packages` root is rejected in core and the Linux preload with one log line; package natives load in place and never create `.vise-hot` inside `packages/<id>/`; the 256-file/32-MiB cap moved into the shared scanner so core and Luau agree; package ids now reject trailing `.` and `..` (the `vise.storage` stem rules); duplicate declared plugin filenames across packages are skipped with the loser logged; manifests with a UTF-8 BOM parse; and `packages/<id>/` with a trailing separator no longer fails with `id_mismatch`.
+- **Package audio paths:** `vise.audio.play`/`play_at` return false/nil for an unresolved `@/` asset instead of dereferencing an empty path.
+
 ---
 
 ## [0.6.0] - 2026-12-15
@@ -102,15 +118,8 @@ Full release notes: [`docs/releases/v0.5.2.md`](docs/releases/v0.5.2.md).
 - **`vise.input` says when it does not know a key, button or axis name (`plugins/luau`):** an unknown name still reads as not pressed (or `0`), but the first use of each one now logs a warning naming the script and the name, so a typo like `just_pressed("F13x")` no longer fails silently. At most 16 names per script are reported; numbers out of range stay silent. Covered by `vise.offline.luau_ecosystem_input`.
 - **`vise.log` says when it drops lines (`plugins/luau`):** lines past the log budget (16 per tick, 16 while loading, 16 per UI frame) were dropped without a trace; the next tick now logs one warning naming the script and how many lines were dropped. Covered by `vise.offline.luau_ecosystem_error_messages`.
 - **The Luau validator reports `vise.*` names VISE does not have** (rule `unknown-vise-api`, an error): `vise.input.was_pressed`, `vise.timers.after`, `vise.log.info` and the like are checked against `sdk/luau/vise.d.luau` (shipped next to the validator in the runner bundle; skipped when it is missing), with a suggestion. `vise.gameui` keeps its own checks. The validator's own tests used `vise.ui.on_render`, which does not exist either; they now use `vise.ui.on_hud`.
-- **One-folder package core (`core/include/vise/mod_package.hpp`):** header-only `vise.mod.v1` manifest parser/validator and `packages/*/vise.mod.json` discovery (including `packages/.disabled/`), shared by core and the Luau plugin. Core now loads manifest-listed package plugins after the flat `plugins/` scan in `(load_order, id, path)` order, rejects nested bridge filenames, gives a package native file precedence over a flat copy of the same filename, and puts the runner root plus the package plugin directory on the native dependency search path.
-- **Package picture assets (`picture_load`, DX12 overlay):** core UI picture validation and `vise.ui.draw_image`/font resolution now accept absolute paths under `<runner>/packages/<id>/assets/` in addition to the existing flat `scripts/` containment, with the same canonical-containment and symlink rules. Flat behavior is unchanged.
 
 ### Fixed
-- **Package contract hardening (`core/include/vise/mod_package.hpp`, `PluginManager`):** a missing declared package plugin no longer invalidates the package (native loading skips it with one warning); a symlinked/junction `packages` root is rejected in core and the Linux preload with one log line; package natives load in place and never create `.vise-hot` inside `packages/<id>/`; the 256-file/32-MiB cap moved into the shared scanner so core and Luau agree; package ids now reject trailing `.` and `..` (the `vise.storage` stem rules); duplicate declared plugin filenames across packages are skipped with the loser logged; manifests with a UTF-8 BOM parse; and `packages/<id>/` with a trailing separator no longer fails with `id_mismatch`.
-- **Package picture names:** an explicit `picture_load` name from a package entry is passed through unchanged, so `joaat(name)` still matches the texture dictionary; a generated default name is the package id plus the path below `assets/` (`assets/ui/icon.png` -> `<id>/ui/icon`), so subdirectories cannot collide.
-- **Package audio paths:** `vise.audio.play`/`play_at` return false/nil for an unresolved `@/` asset instead of dereferencing an empty path.
-- **Package limits and paths:** flat scripts and packages share `max_scripts` (including the oversized-retention path, and rejected candidates no longer push out a running version), flat-vs-package shadowing folds case on Windows and shadowed copies no longer count toward the flat limit, package module parents are revalidated on every poll, and `@/` assets must stay under `assets/`.
-- **Package watch and native hardening:** `scripts_dir` now selects the same `packages` root in core, the Luau watcher and the asset roots; hot package edits re-check the 256-file/32-MiB caps and incomplete module walks are never published as a version; manifest path fields must be valid UTF-8 and one malformed package cannot fail the scan; package natives stay out of the flat plugin watcher, declared exclusions persist during native watch, and package natives are restart-scoped for explicit reloads.
 
 ---
 
