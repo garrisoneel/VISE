@@ -6596,10 +6596,13 @@ bool packages_tests()
         TempDir root("packages-integration");
         CHECK(!root.path.empty());
         const auto scripts = root.path / "scripts";
-        CHECK(write_text_file(scripts / "lib/shared.luau", "return { name = 'shared' }\n"));
+        CHECK(write_text_file(scripts / "lib/shared.luau",
+                              "return { name = 'v1', n = 1 }\n"));
         CHECK(write_text_file(scripts / "flat.luau", R"(
             assert(vise.mod == nil, "flat scripts have no package manifest")
-            assert(require("shared").name == "shared")
+            local shared = require("shared")
+            assert(type(shared.name) == "string")
+            vise.log("flat shared " .. shared.name)
             vise.log("flat loaded")
         )"));
         CHECK(write_text_file(scripts / "dup.luau", "vise.log('flat dup loaded')\n"));
@@ -6619,7 +6622,9 @@ bool packages_tests()
             "schema": "vise.mod.v1", "id": "dup", "name": "Dup", "entry": "scripts/main.luau"
         })"));
         CHECK(write_text_file(packages / "dup" / "scripts/main.luau", R"(
-            assert(require("shared").name == "shared")
+            local shared = require("shared")
+            assert(type(shared.name) == "string")
+            vise.log("package dup shared " .. shared.name)
             vise.log("package dup loaded")
         )"));
 
@@ -6737,6 +6742,9 @@ bool packages_tests()
         CHECK(!has_info("disabled loaded"));
         CHECK(has_warn("Luau package 'dup' wins over flat script 'dup.luau'"));
         CHECK(has_info("asset loaded"));
+        CHECK(has_info("flat shared v1"));
+        CHECK(has_info("package dup shared v1"));
+        CHECK(count_info("fixture tick") >= 1u);
 
         // Package storage is keyed by the package id, never by the entry stem.
         std::string storage_text;
@@ -6766,10 +6774,31 @@ bool packages_tests()
         CHECK(std::filesystem::path(calls.drawn) == expected_icon);
         CHECK(std::filesystem::path(calls.font) == expected_font);
 
+        // Same stem, different supported formats: default names stay distinct.
+        {
+            const std::size_t before = picture.names.size();
+            CHECK(write_text_file(packages / "asset_pkg" / "assets" / "shape.png", "png"));
+            CHECK(write_text_file(packages / "asset_pkg" / "assets" / "shape.jpg", "jpg"));
+            CHECK(write_text_file(packages / "asset_pkg" / "scripts/main.luau", R"(
+                assert(type(vise.gameui.picture_load("@/assets/shape.png")) == "string")
+                assert(type(vise.gameui.picture_load("@/assets/shape.jpg")) == "string")
+                vise.log("shape formats loaded")
+            )"));
+            CHECK(host.core.dispatch(0.25) == VISE_OK &&
+                  host.core.dispatch(0.25) == VISE_OK);
+            CHECK(count_info("shape formats loaded") == 1u);
+            CHECK(picture.names.size() == before + 2u);
+            if (picture.names.size() == before + 2u) {
+                CHECK(picture.names[before] == "asset_pkg/shape");
+                CHECK(picture.names[before + 1] == "asset_pkg/shape.jpg");
+            }
+        }
+
 #ifndef _WIN32
         // A generated default name stays inside the bridge's 255-byte limit.
         // (Skipped on Windows: the deep fixture path may exceed MAX_PATH.)
         {
+            const std::size_t before = picture.names.size();
             const std::string deep_segment(85, 'd');
             const auto deep_asset = packages / "asset_pkg" / "assets" / deep_segment /
                                     deep_segment / deep_segment / "icon.png";
@@ -6783,8 +6812,8 @@ bool packages_tests()
             CHECK(host.core.dispatch(0.25) == VISE_OK &&
                   host.core.dispatch(0.25) == VISE_OK);
             CHECK(count_info("deep asset loaded") == 1u);
-            CHECK(picture.names.size() == 4u);
-            if (picture.names.size() == 4u) {
+            CHECK(picture.names.size() == before + 1u);
+            if (picture.names.size() == before + 1u) {
                 CHECK(picture.names.back().size() <= 255u);
                 CHECK(picture.names.back().starts_with("asset_pkg/"));
             }
@@ -6796,12 +6825,15 @@ bool packages_tests()
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
         CHECK(count_info("fixture loaded ") == 1u);
 
-        // Shared scripts/lib edits still reload both flat consumers and packages.
+        // Shared scripts/lib edits still reload both flat consumers and packages,
+        // and the new module contents are what the fresh VMs see.
         CHECK(write_text_file(scripts / "lib/shared.luau",
-                              "return { name = 'shared' } -- edited\n"));
+                              "return { name = 'v2', n = 2 }\n"));
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
         CHECK(count_info("flat loaded") == 2u);
         CHECK(count_info("package dup loaded") == 2u);
+        CHECK(has_info("flat shared v2"));
+        CHECK(has_info("package dup shared v2"));
 
         // Hot reload waits for two matching snapshots (250 ms each).
         const auto fixture_entry = packages / "vise_fixture" / "scripts" / "main.luau";
@@ -6820,14 +6852,16 @@ bool packages_tests()
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
         CHECK(count_info("fixture loaded ") == 3u);
 
-        // A broken required module keeps the last good VM running.
+        // A broken required module keeps the last good VM running and ticking.
         const auto core_module = packages / "vise_fixture" / "scripts/lib/core.luau";
         std::string core_source;
         CHECK(read_file_text(core_module, core_source));
+        const auto fixture_ticks_before_broken = count_info("fixture tick");
         CHECK(write_text_file(core_module, "return (\n"));
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
         CHECK(host.logs.reload_failures == 1u);
         CHECK(count_info("fixture loaded ") == 3u);
+        CHECK(count_info("fixture tick") > fixture_ticks_before_broken);
         CHECK(write_text_file(core_module, core_source + "\n-- recovered\n"));
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
         CHECK(host.logs.reload_failures == 1u);
@@ -6839,9 +6873,11 @@ bool packages_tests()
         for (int i = 0; i < 300; ++i) {
             CHECK(write_text_file(bulk / ("f" + std::to_string(i) + ".bin"), "x"));
         }
+        const auto fixture_ticks_before_cap = count_info("fixture tick");
         CHECK(write_text_file(fixture_entry, entry_text + "\nvise.log(\"over cap\")\n"));
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
         CHECK(count_info("fixture loaded ") == 4u);
+        CHECK(count_info("fixture tick") > fixture_ticks_before_cap);
         CHECK(!has_info("over cap"));
         CHECK(has_warn("more than 256 files"));
         CHECK(has_warn("last working version keeps running"));
@@ -6887,10 +6923,25 @@ bool packages_tests()
         };
         CHECK(info_count("a_pkg loaded") == 1u);
         CHECK(info_count("b_pkg loaded") == 0u);
-        CHECK(std::any_of(host.logs.warns.begin(), host.logs.warns.end(),
-                          [](const std::string& line) {
-                              return line.find("max_scripts") != std::string::npos;
-                          }));
+        const auto warn_count = [&host](std::string_view needle) {
+            return std::count_if(host.logs.warns.begin(), host.logs.warns.end(),
+                                 [needle](const std::string& line) {
+                                     return line.find(needle) != std::string::npos;
+                                 });
+        };
+        CHECK(warn_count("'b_pkg' not loaded") == 1u);
+
+        // A refused candidate that disappears clears its warning state; if it
+        // returns while still blocked, the refusal is reported again.
+        const auto b_entry = root.path / "packages" / "b_pkg" / "scripts/main.luau";
+        CHECK(std::filesystem::remove(b_entry));
+        for (int i = 0; i < 2; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(write_text_file(b_entry, "vise.log('b_pkg loaded')\n"));
+        for (int i = 0; i < 3; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(info_count("b_pkg loaded") == 0u);
+        CHECK(warn_count("'b_pkg' not loaded") == 2u);
         host.plugin.stop();
     }
 
@@ -6907,7 +6958,8 @@ bool packages_tests()
             "{\"schema\":\"vise.mod.v1\",\"id\":\"slot_pkg\",\"entry\":\"scripts/main.luau\"}";
         CHECK(write_text_file(root.path / "packages" / "slot_pkg" / "vise.mod.json", manifest));
         CHECK(write_text_file(root.path / "packages" / "slot_pkg" / "scripts/main.luau",
-                              "vise.log('slot_pkg loaded')\n"));
+                              "vise.log('slot_pkg loaded')\n"
+                              "vise.on_tick(function() vise.log('slot_pkg tick') end)\n"));
 
         Host host;
         CHECK(host.start());
@@ -6921,34 +6973,62 @@ bool packages_tests()
         };
         CHECK(info_count("slot_pkg loaded") == 1u);
 
+        const auto warn_count = [&host](std::string_view needle) {
+            return std::count_if(host.logs.warns.begin(), host.logs.warns.end(),
+                                 [needle](const std::string& line) {
+                                     return line.find(needle) != std::string::npos;
+                                 });
+        };
         // One slot is left for flat scripts.
-        CHECK(write_text_file(scripts / "first.luau", "vise.log('first flat loaded')\n"));
+        CHECK(write_text_file(scripts / "first.luau",
+                              "vise.log('first flat loaded')\n"
+                              "vise.on_tick(function() vise.log('first flat tick') end)\n"));
         CHECK(write_text_file(scripts / "second.luau", "vise.log('second flat loaded')\n"));
         for (int i = 0; i < 3; ++i)
             CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(info_count("first flat loaded") == 1u);
         CHECK(info_count("second flat loaded") == 0u);
-        CHECK(std::any_of(host.logs.warns.begin(), host.logs.warns.end(),
-                          [](const std::string& line) {
-                              return line.find("'second.luau' not loaded: max_scripts") !=
-                                     std::string::npos;
-                          }));
+        CHECK(warn_count("'second.luau' not loaded: max_scripts") == 1u);
 
-        // first.luau goes over the source limit while third.luau appears: the package
-        // keeps its slot and third.luau takes first's, because keeping first would mean 3.
+        // first.luau grows over the source limit. A failed candidate must not
+        // evict it: it keeps running and ticking until a loadable script takes the slot.
         CHECK(std::filesystem::remove(scripts / "second.luau"));
+        const auto first_ticks_before_bad = info_count("first flat tick");
         CHECK(write_text_file(scripts / "first.luau",
                               "vise.log('first flat loaded')\n" + std::string(5000u, 'x')));
-        CHECK(write_text_file(scripts / "third.luau", "vise.log('third flat loaded')\n"));
+        CHECK(write_text_file(scripts / "bad.luau", "error('bad flat boom')\n"));
+        for (int i = 0; i < 3; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 1u);
+        CHECK(info_count("first flat tick") > first_ticks_before_bad);
+        CHECK(warn_count("keeps running") == 1u);
+        CHECK(warn_count("unloaded: first.luau") == 0u);
+
+        // third.luau initializes and takes first's slot; slot_pkg stays active.
+        CHECK(std::filesystem::remove(scripts / "bad.luau"));
+        CHECK(write_text_file(scripts / "third.luau",
+                              "vise.log('third flat loaded')\n"
+                              "vise.on_tick(function() vise.log('third flat tick') end)\n"));
         for (int i = 0; i < 3; ++i)
             CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(info_count("slot_pkg loaded") == 1u);
         CHECK(info_count("third flat loaded") == 1u);
         CHECK(info_count("first flat loaded") == 1u);
-        CHECK(std::any_of(host.logs.warns.begin(), host.logs.warns.end(),
-                          [](const std::string& line) {
-                              return line.find("unloaded: first.luau") != std::string::npos;
-                          }));
+        CHECK(warn_count("unloaded: first.luau") == 1u);
+        const auto first_ticks_stopped = info_count("first flat tick");
+        const auto slot_ticks_before = info_count("slot_pkg tick");
+        const auto third_ticks_before = info_count("third flat tick");
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(info_count("slot_pkg tick") > slot_ticks_before);
+        CHECK(info_count("third flat tick") > third_ticks_before);
+        CHECK(info_count("first flat tick") == first_ticks_stopped);
+
+        // A blocked flat name that was removed warns again when it comes back.
+        CHECK(write_text_file(scripts / "second.luau", "vise.log('second flat loaded')\n"));
+        for (int i = 0; i < 3; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(info_count("second flat loaded") == 0u);
+        CHECK(warn_count("'second.luau' not loaded: max_scripts") == 2u);
 
         host.plugin.stop();
     }
@@ -6971,8 +7051,9 @@ bool packages_tests()
             vise.on_tick(function()
                 if not known then
                     known = true
-                    assert(require("shared").n == 1)
-                    vise.log("late shared required")
+                    local shared = require("shared")
+                    assert(type(shared.n) == "number")
+                    vise.log("late shared " .. tostring(shared.n))
                 end
             end)
             vise.log("late loaded")
@@ -6989,11 +7070,11 @@ bool packages_tests()
                                  });
         };
         CHECK(info_count("late loaded") == 1u);
-        CHECK(info_count("late shared required") == 1u);
-        CHECK(write_text_file(scripts / "lib/shared.luau", "return { n = 1 } -- edited\n"));
+        CHECK(info_count("late shared 1") == 1u);
+        CHECK(write_text_file(scripts / "lib/shared.luau", "return { n = 2 }\n"));
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
         CHECK(info_count("late loaded") == 2u);
-        CHECK(info_count("late shared required") == 2u);
+        CHECK(info_count("late shared 2") == 1u);
         host.plugin.stop();
     }
 
@@ -7013,7 +7094,8 @@ bool packages_tests()
             return write_text_file(package / "vise.mod.json", manifest) &&
                    write_text_file(package / "scripts/main.luau", body);
         };
-        CHECK(make("a_pkg", "vise.log('a loaded')\n"));
+        CHECK(make("a_pkg", "vise.log('a loaded')\n"
+                            "vise.on_tick(function() vise.log('a tick') end)\n"));
         CHECK(make("c_bad", "error('c boom')\n"));
         CHECK(make("z_pkg", "vise.log('z loaded')\n"));
 
@@ -7027,15 +7109,108 @@ bool packages_tests()
                                    return line.find(needle) != std::string::npos;
                                });
         };
+        const auto info_count = [&host](std::string_view needle) {
+            return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
+                                 [needle](const std::string& line) {
+                                     return line.find(needle) != std::string::npos;
+                                 });
+        };
+        // z_pkg takes the slot that inactive c_bad never occupied.
+        CHECK(info_count("a loaded") == 1u);
+        CHECK(info_count("z loaded") == 1u);
         CHECK(host.logs.reload_failures == 1u);
 
         // Grow only a_pkg past the entry limit: c_bad still cannot start, so the
-        // last good a_pkg must keep its slot.
+        // last good a_pkg must keep its slot and keep ticking.
+        const auto a_ticks_before = info_count("a tick");
         CHECK(write_text_file(root.path / "packages" / "a_pkg" / "scripts/main.luau",
                               "vise.log('a loaded')\n" + std::string(5000u, 'x')));
         CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(info_count("a tick") > a_ticks_before);
         CHECK(has_warn("keeps running"));
         CHECK(!has_warn("unloaded: a_pkg"));
+        host.plugin.stop();
+    }
+
+    // 7. A package-only install with a custom scripts_dir works when the flat
+    //    scripts folder is absent, while an existing non-directory scripts path
+    //    is still rejected.
+    {
+        TempDir root("packages-only-custom-root");
+        CHECK(!root.path.empty());
+        const auto scripts = root.path / "custom" / "scripts";
+        const auto package = root.path / "custom" / "packages" / "only_pkg";
+        CHECK(write_text_file(package / "vise.mod.json",
+                              "{\"schema\":\"vise.mod.v1\",\"id\":\"only_pkg\","
+                              "\"entry\":\"scripts/main.luau\"}"));
+        CHECK(write_text_file(package / "scripts/main.luau",
+                              "vise.log('only pkg loaded')\n"));
+        CHECK(!std::filesystem::exists(scripts));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(std::any_of(host.logs.infos.begin(), host.logs.infos.end(),
+                          [](const std::string& line) {
+                              return line.find("only pkg loaded") != std::string::npos;
+                          }));
+        host.plugin.stop();
+
+        // An existing flat path that is not a directory still fails registration.
+        TempDir bad("packages-only-bad-flat-root");
+        CHECK(!bad.path.empty());
+        const auto bad_scripts = bad.path / "scripts";
+        CHECK(write_text_file(bad_scripts, "not a directory\n"));
+        const auto bad_package = bad.path / "packages" / "only_pkg";
+        CHECK(write_text_file(bad_package / "vise.mod.json",
+                              "{\"schema\":\"vise.mod.v1\",\"id\":\"only_pkg\","
+                              "\"entry\":\"scripts/main.luau\"}"));
+        CHECK(write_text_file(bad_package / "scripts/main.luau", "vise.log('never')\n"));
+        Host bad_host;
+        CHECK(bad_host.start());
+        CHECK(bad_host.watch(bad_scripts) != VISE_OK);
+        bad_host.plugin.stop();
+    }
+
+    // 8. Package-local module fingerprints have their own budget: 64 local
+    //    requires cannot stop a shared module from being tracked for reload.
+    {
+        TempDir root("packages-local-budget");
+        CHECK(!root.path.empty());
+        const auto scripts = root.path / "scripts";
+        std::filesystem::create_directories(scripts);
+        CHECK(write_text_file(scripts / "lib/shared.luau", "return { n = 1 }\n"));
+        const auto package = root.path / "packages" / "budget_pkg";
+        CHECK(write_text_file(package / "vise.mod.json",
+                              "{\"schema\":\"vise.mod.v1\",\"id\":\"budget_pkg\","
+                              "\"entry\":\"scripts/main.luau\"}"));
+        for (int i = 1; i <= 64; ++i) {
+            CHECK(write_text_file(package / "scripts" / "lib" / ("m" + std::to_string(i) + ".luau"),
+                                  "return {}\n"));
+        }
+        CHECK(write_text_file(package / "scripts/main.luau", R"(
+            for i = 1, 64 do
+                assert(type(require("@/m" .. tostring(i))) == "table")
+            end
+            local shared = require("shared")
+            assert(type(shared.n) == "number")
+            vise.log("budget shared " .. tostring(shared.n))
+        )"));
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(scripts) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        const auto info_count = [&host](std::string_view needle) {
+            return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
+                                 [needle](const std::string& line) {
+                                     return line.find(needle) != std::string::npos;
+                                 });
+        };
+        CHECK(info_count("budget shared 1") == 1u);
+        CHECK(write_text_file(scripts / "lib/shared.luau", "return { n = 2 }\n"));
+        CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+        CHECK(info_count("budget shared 2") == 1u);
         host.plugin.stop();
     }
 

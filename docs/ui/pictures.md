@@ -15,11 +15,12 @@ asset. In package scripts, `"@/assets/icon.png"` resolves to `<runner>/packages/
 path to the bridge. Core accepts only `<packages root>/<id>/assets/<file>`: the target must be a
 regular file, stay inside the packages root after canonicalization, and not escape through a symlink.
 For a `@/assets/...` path, a default picture name is the package id plus the path below `assets/`
-without its extension (`@/assets/icon.png` -> `<id>/icon`, `@/assets/ui/icon.png` ->
-`<id>/ui/icon`), so two packages — or two subdirectories — may both ship `icon.png`. Any other path
-inside a package uses only the file stem (`<id>/icon`). A generated name over the dictionary's
-255-byte limit is replaced with `<id>/<16-hex FNV-1a 64 hash of the full default name>`; deep paths
-keep working. An explicit `name` is passed through unchanged as the dictionary key; an empty string
+minus its extension: `@/assets/icon.png` -> `<id>/icon`, `@/assets/ui/icon.png` -> `<id>/ui/icon`.
+A PNG drops its extension; another supported format keeps its lower-case extension
+(`@/assets/icon.jpg` -> `<id>/icon.jpg`), so same-stem formats and subdirectories stay distinct.
+Any other path inside a package uses the same rule on the file name (`<id>/icon`, or
+`<id>/icon.jpg`). A generated name over the dictionary's 255-byte limit is replaced with
+`<id>/<16-hex FNV-1a 64 hash of the full default name>`; deep paths keep working. An explicit `name` is passed through unchanged as the dictionary key; an empty string
 counts as no name and falls back to the bridge's stem-based name (without the package prefix), so pass
 a real name when two packages share a stem.
 

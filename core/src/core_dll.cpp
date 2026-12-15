@@ -5831,7 +5831,14 @@ private:
                         "vise_luau_watch_directory", "vise-luau.asi");
                 if (watch_dir != nullptr) {
                     std::error_code scripts_ec;
-                    if (std::filesystem::is_directory(scripts_dir, scripts_ec) && !scripts_ec) {
+                    std::error_code packages_ec;
+                    const bool scripts_ready =
+                        std::filesystem::is_directory(scripts_dir, scripts_ec) && !scripts_ec;
+                    // A package-only install may omit the flat scripts folder when
+                    // its sibling package root exists.
+                    const bool packages_ready =
+                        std::filesystem::is_directory(packages_dir, packages_ec) && !packages_ec;
+                    if (scripts_ready || packages_ready) {
                         const std::string utf8_scripts_dir = path_to_utf8(scripts_dir);
                         const vise_status_t watch_status = watch_dir(vise::view(utf8_scripts_dir));
                         if (watch_status == VISE_OK) {

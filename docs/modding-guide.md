@@ -204,14 +204,14 @@ The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `c
 | Execution budget | `120,000` VM safepoints per tick handler resume, timer, or event callback. A callback that runs out is stopped and the log says so, then names where it was, one frame per line (`  at mymod.luau:42 function rebuild_list`), so long loops can be split with `vise.wait(0)` or `vise.timer.after`. |
 | `WAIT(ms)` / `vise.wait(ms)` range | `0` to `60,000` ms (finite number) |
 | Log budget | `16` buffered messages during init, `16` per tick, `256` bytes max per line. Lines past the budget are dropped, and the next tick logs a warning saying how many. |
-| `vise.storage` per-script JSON file | `64 KiB` max under `<scripts_dir>/.data/<script_stem>.json` |
+| `vise.storage` per-script JSON file | `64 KiB` max under `<scripts_dir>/.data/<script_stem>.json` (package entries use `<id>.json`) |
 | Watched directory | Up to `32` direct regular `.luau` files, `128` total directory entries at the default script limit, `250 ms` debounce |
 
 ---
 
 ### One-Folder Packages (`packages/<id>/`)
 
-A mod can also be one self-contained directory under `packages/`, beside the flat `scripts/` tree. The package root is the sibling of the configured scripts directory, so the default is `<runner>/packages/` and `scripts_dir=custom/scripts` uses `<runner>/custom/packages/`. The runtime discovers a folder only when it contains `vise.mod.json`; without the manifest the folder is ignored.
+A mod can also be one self-contained directory under `packages/`, beside the flat `scripts/` tree (a package-only install may omit `scripts/` when the package root exists). The package root is the sibling of the configured scripts directory, so the default is `<runner>/packages/` and `scripts_dir=custom/scripts` uses `<runner>/custom/packages/`. The runtime discovers a folder only when it contains `vise.mod.json`; without the manifest the folder is ignored.
 
 ```text
 packages/vise_trailer/
@@ -236,7 +236,7 @@ packages/vise_trailer/
 
 - `schema`, `id`, and `entry` are required. `id` must equal the folder name and match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; it may not be `lib`, `examples`, `.data`, `.disabled`, or a Windows reserved device name, and it may not end with `.` or contain `..` (the same rules `vise.storage` applies). `name` defaults to `id`; `version` is free-form.
 - `entry` is a relative `.luau` file inside the package. It is the only script that loads; every other `.luau` in the package is a module.
-- `plugins` lists relative `.asi`/`.so` files inside the package. Only listed files load, and bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, `lib*.so`) are rejected. A package may not replace a bridge or `xinput1_4.dll`. Declared filenames are globally unique across packages: a later duplicate is skipped and logged. An absent declared file is likewise skipped with one warning; the package entry still loads.
+- `plugins` lists relative `.asi`/`.so` files inside the package. Only listed files load, and bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, and their `lib`-prefixed `.so` equivalents) are rejected. A package may not replace a bridge or `xinput1_4.dll`. Declared filenames are globally unique across packages: a later duplicate is skipped and logged. An absent declared file is likewise skipped with one warning; the package entry still loads.
 - `load_order` (integer, default `0`) orders packages among themselves only. Flat `plugins/*.asi` still load first; package natives then load by `(load_order, id, path)`, and package Luau entries load after flat scripts.
 
 Inside a package entry:
@@ -244,9 +244,9 @@ Inside a package entry:
 - `require("@/core")` resolves `<package>/scripts/lib/core.luau`; bare `require("name")` still resolves the shared `scripts/lib`. A package-local module may not shadow a shared VISE library name; `@/` is the only package-local form.
 - `vise.mod` is a read-only `{ id, name, version, entry }` table, absent for flat scripts.
 - `vise.storage` writes `<scripts_dir>/.data/<id>.json`, never the entry stem. Keep old data by naming the folder after the old script stem.
-- `"@/assets/icon.png"` resolves inside the package (`assets/` is required) for `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font`, and `vise.audio.play*`. For a `@/assets/...` path, a `picture_load` default name is the package id plus the path below `assets/` (`@/assets/icon.png` -> `<id>/icon`, `@/assets/ui/icon.png` -> `<id>/ui/icon`), so two packages or subdirectories may both ship `icon.png`; any other path inside a package uses `<id>/<file stem>` (package `demo` loading its own `icon.png` gets `demo/icon`). A generated name over the bridge's 255-byte limit becomes `<id>/<16-hex FNV-1a hash of the name>`. An explicit name is used unchanged as the dictionary key (an empty string counts as no name and falls back to the stem without the package prefix).
+- `"@/assets/icon.png"` resolves inside the package (`assets/` is required) for `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font`, and `vise.audio.play*`. For a `@/assets/...` path, a `picture_load` default name is the package id plus the path below `assets/` (`@/assets/icon.png` -> `<id>/icon`, `@/assets/ui/icon.png` -> `<id>/ui/icon`). A PNG drops its extension; another supported format keeps its lower-case extension (`@/assets/icon.jpg` -> `<id>/icon.jpg`), so `icon.png` and `icon.jpg` can coexist. Any other path inside a package uses `<id>/<file stem>` (package `demo` loading its own `icon.png` gets `demo/icon`) or `<id>/<stem>.<ext>` for non-PNG formats. A generated name over the bridge's 255-byte limit becomes `<id>/<16-hex FNV-1a hash of the name>`. An explicit name is used unchanged as the dictionary key (an empty string counts as no name and falls back to the stem without the package prefix).
 
-Reload and lifecycle: the entry plus all `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot and last-good rules as flat scripts; assets are never re-read by the poll. Discovery runs once per watch session, so adding, removing, or enabling a package folder takes a restart. One package consumes one `max_scripts` slot and is capped at 256 files / 32 MiB; a bad or over-cap package is skipped with one log line.
+Reload and lifecycle: the entry plus all `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot and last-good rules as flat scripts; assets are never re-read by the poll. Discovery runs once per watch session, so adding or enabling a package folder - and discovering or unloading its native plugins - takes a restart. Removing a running package folder or moving it to `packages/.disabled/<id>/` unloads its Luau entry after two matching snapshots without a restart; its already-loaded natives stay loaded until restart. One package consumes one `max_scripts` slot and is capped at 256 files / 32 MiB; a bad or over-cap package is skipped with one log line.
 
 Disable a package by renaming the folder to `packages/.disabled/<id>/`; do not move its files individually. The runtime loads the active copy and logs the disabled copy as shadowed if both exist.
 

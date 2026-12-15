@@ -1099,6 +1099,26 @@ constexpr std::size_t max_watched_modules_per_script = 64;
 // The game's picture dictionary rejects names over this many bytes (game_ui text_max).
 constexpr std::size_t max_picture_name_bytes = 255u;
 
+// Module names are compared as file identities: case-insensitive only where the
+// filesystem is (Windows), exact on case-sensitive filesystems.
+bool same_module_identity(std::string_view lhs, std::string_view rhs) noexcept
+{
+#ifdef _WIN32
+    if (lhs.size() != rhs.size())
+        return false;
+    for (std::size_t i = 0u; i < lhs.size(); ++i) {
+        auto fold = [](char ch) {
+            return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+        };
+        if (fold(lhs[i]) != fold(rhs[i]))
+            return false;
+    }
+    return true;
+#else
+    return lhs == rhs;
+#endif
+}
+
 const char* read_module_file(const std::filesystem::path& path, std::size_t limit,
                              std::string& source)
 {
@@ -5010,9 +5030,11 @@ struct Runtime {
                 *candidate_modules = candidate->dependencies;
             return false;
         }
-        rollback_guard.candidate_ptr = nullptr;
+        // Prepare the dependency snapshot while rollback is still armed: an
+        // allocation failure here must still restore rows/styles/sprites.
         if (candidate_modules)
             *candidate_modules = candidate->dependencies;
+        rollback_guard.candidate_ptr = nullptr;
 
         // The candidate initialized, so the running version is going away: let it clean up
         // while its VM, timers and event subscriptions are still intact.
@@ -5040,24 +5062,13 @@ struct Runtime {
             return;
 
         // A file over the source limit is not in `sources`. Treat it like an edit that fails
-        // to load: the version that is running keeps running. The exception is a folder at
-        // its max_scripts limit, where the kept versions give their slots to loadable files.
+        // to load: the version that is running keeps running. A kept version gives its slot
+        // only after a loadable replacement actually initializes (enforce_slot_limit).
         const auto& oversized = directory->oversized();
-        std::size_t kept_count = 0;
-        for (const auto& entry : watched) {
-            if (entry.second.active && oversized.contains(entry.first))
-                ++kept_count;
-        }
-        // Packages use slots from the same pool, so an oversized flat script may only keep
-        // running while flat and package slots still fit together.
-        const bool keep_oversized =
-            active_package_count() + sources->size() + kept_count <= limits.max_scripts;
-        report_oversized(oversized, keep_oversized);
-
         for (auto& entry : watched) {
             if (entry.second.package || !entry.second.active || sources->contains(entry.first))
                 continue;
-            if (keep_oversized && oversized.contains(entry.first))
+            if (oversized.contains(entry.first))
                 continue;
             entry.second.active->unload(Script::UnloadReason::removed);
         }
@@ -5066,7 +5077,7 @@ struct Runtime {
                 return false;
             if (sources->contains(entry.first))
                 return false;
-            return !(keep_oversized && entry.second.active && oversized.contains(entry.first));
+            return !(entry.second.active && oversized.contains(entry.first));
         });
         // Resolve shared dependencies once per poll. Keep failed candidates separate
         // so fixing a newly introduced import retries the edit without losing the live VM.
@@ -5119,7 +5130,9 @@ struct Runtime {
             entry.pending_modules.clear();
 
             // One flat script occupies one max_scripts slot, shared with package entries.
-            if (!entry.active && active_script_count() >= limits.max_scripts) {
+            // Kept oversized versions are only retired after a replacement initializes.
+            if (!entry.active &&
+                active_script_count() - oversized_active_count() >= limits.max_scripts) {
                 if (flat_slot_reported.insert(flat_shadow_key(name)).second) {
                     host.log(VISE_LOG_WARN,
                              "Luau script '" + std::string(name.begin(), name.end()) +
@@ -5139,6 +5152,7 @@ struct Runtime {
             if (replace(entry.active, source, chunk.c_str(), nullptr, std::move(storage_path),
                         rejected, &entry.rejected_modules)) {
                 flat_slot_reported.erase(flat_shadow_key(name));
+                enforce_slot_limit();
                 entry.rejected_modules.clear();
                 entry.loaded_source = std::move(candidate_source);
                 entry.rejected_source.reset();
@@ -5146,6 +5160,14 @@ struct Runtime {
                 entry.rejected_source = std::move(candidate_source);
             }
         }
+        // Blocked flat names that disappear stop being reported so a later refusal warns again.
+        std::set<std::u8string> source_keys;
+        for (const auto& [name, source] : *sources)
+            source_keys.insert(flat_shadow_key(name));
+        std::erase_if(flat_slot_reported, [&source_keys](const std::u8string& key) {
+            return !source_keys.contains(key);
+        });
+        report_oversized(oversized);
         directory->accept();
     }
 
@@ -5175,7 +5197,63 @@ struct Runtime {
         return count;
     }
 
-    void report_package_oversized(const std::set<std::u8string>& oversized, bool keep_oversized)
+    // Active last-good versions kept past a source-limit edit. They hold a slot
+    // only until a loadable replacement actually needs it.
+    std::size_t oversized_active_count() const noexcept
+    {
+        std::size_t count = 0u;
+        for (const auto& entry : watched) {
+            if (!entry.second.active)
+                continue;
+            if (entry.second.package) {
+                if (packages && packages->oversized().contains(entry.first))
+                    ++count;
+            } else if (directory && directory->oversized().contains(entry.first)) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    bool retire_oversized_flat()
+    {
+        if (!directory)
+            return false;
+        const auto& oversized = directory->oversized();
+        for (auto it = watched.begin(); it != watched.end(); ++it) {
+            if (it->second.package || !it->second.active || !oversized.contains(it->first))
+                continue;
+            it->second.active->unload(Script::UnloadReason::removed);
+            watched.erase(it);
+            return true;
+        }
+        return false;
+    }
+
+    bool retire_oversized_package()
+    {
+        if (!packages)
+            return false;
+        const auto& oversized = packages->oversized();
+        for (auto it = watched.begin(); it != watched.end(); ++it) {
+            if (!it->second.package || !it->second.active || !oversized.contains(it->first))
+                continue;
+            it->second.active->unload(Script::UnloadReason::removed);
+            watched.erase(it);
+            return true;
+        }
+        return false;
+    }
+
+    void enforce_slot_limit()
+    {
+        while (active_script_count() > limits.max_scripts) {
+            if (!retire_oversized_flat() && !retire_oversized_package())
+                break;
+        }
+    }
+
+    void report_package_oversized(const std::set<std::u8string>& oversized)
     {
         std::erase_if(package_oversized_reported, [&oversized](const auto& entry) {
             return !oversized.contains(entry.first);
@@ -5183,7 +5261,7 @@ struct Runtime {
         for (const auto& key : oversized) {
             const auto running = watched.find(key);
             const bool has_version = running != watched.end() && running->second.active;
-            const bool kept = has_version && keep_oversized;
+            const bool kept = has_version;
             const auto reported = package_oversized_reported.find(key);
             const bool first_report = reported == package_oversized_reported.end();
             if (!first_report && !(reported->second && !kept))
@@ -5216,11 +5294,6 @@ struct Runtime {
             return;
 
         const auto& oversized = packages->oversized();
-        std::size_t kept_count = 0;
-        for (const auto& entry : watched) {
-            if (entry.second.package && entry.second.active && oversized.contains(entry.first))
-                ++kept_count;
-        }
 
         auto shared_dependencies = [](const ModuleVersions& deps) {
             ModuleVersions shared;
@@ -5255,43 +5328,31 @@ struct Runtime {
                 std::string_view name(key);
                 if (!name.starts_with("@/") || !version)
                     continue;
-                const auto found = merged.find(std::string(name.substr(2u)));
-                if (found != merged.end())
-                    found->second = version;
+                const std::string local(name.substr(2u));
+                for (auto& [watched_key, watched_version] : merged) {
+                    if (!same_module_identity(watched_key, local))
+                        continue;
+                    watched_version = version;
+                    break;
+                }
             }
             return merged;
         };
 
-        // A rejected candidate that still fails does not occupy a slot, so it
-        // must not push out a running last-good version.
-        std::size_t rejected_count = 0;
-        for (const auto& item : snapshot->scripts) {
-            const auto found = watched.find(vise::luau::PackageWatch::identity(item.package));
-            if (found == watched.end() || found->second.active)
-                continue;
-            const auto& entry = found->second;
-            if (entry.rejected_source == item.source &&
-                entry.rejected_modules == item.modules &&
-                shared_matches(entry.rejected_shared)) {
-                ++rejected_count;
-            }
-        }
-        // Flat scripts use the same slot pool as package entries.
-        const bool keep_oversized =
-            active_flat_count() + (snapshot->scripts.size() - rejected_count) + kept_count <=
-            limits.max_scripts;
-        report_package_oversized(oversized, keep_oversized);
-
         std::set<std::u8string> present;
         for (const auto& item : snapshot->scripts)
             present.insert(vise::luau::PackageWatch::identity(item.package));
+        // Slot refusals for candidates that have disappeared no longer apply.
+        std::erase_if(package_slot_reported, [&present](const std::u8string& key) {
+            return !present.contains(key);
+        });
 
         for (auto& entry : watched) {
             if (!entry.second.package || !entry.second.active)
                 continue;
             if (present.contains(entry.first))
                 continue;
-            if (keep_oversized && oversized.contains(entry.first))
+            if (oversized.contains(entry.first))
                 continue;
             entry.second.active->unload(Script::UnloadReason::removed);
         }
@@ -5300,7 +5361,7 @@ struct Runtime {
                 return false;
             if (present.contains(entry.first))
                 return false;
-            return !(keep_oversized && entry.second.active && oversized.contains(entry.first));
+            return !(entry.second.active && oversized.contains(entry.first));
         });
 
         for (const auto& item : snapshot->scripts) {
@@ -5343,7 +5404,8 @@ struct Runtime {
             }
             entry.pending_shared.clear();
 
-            if (!entry.active && active_script_count() >= limits.max_scripts) {
+            if (!entry.active &&
+                active_script_count() - oversized_active_count() >= limits.max_scripts) {
                 if (package_slot_reported.insert(key).second) {
                     host.log(VISE_LOG_WARN,
                              "Luau package '" + item.package.id + "' not loaded: max_scripts = " +
@@ -5361,6 +5423,8 @@ struct Runtime {
             if (replace(entry.active, item.source, chunk.c_str(), nullptr,
                         std::move(storage_path), rejected, &candidate_modules,
                         item.package)) {
+                package_slot_reported.erase(key);
+                enforce_slot_limit();
                 entry.loaded_source = item.source;
                 entry.loaded_modules = compiled_module_versions(item.modules, candidate_modules);
                 entry.rejected_source.reset();
@@ -5372,6 +5436,7 @@ struct Runtime {
                 entry.rejected_shared = shared_dependencies(candidate_modules);
             }
         }
+        report_package_oversized(oversized);
         packages->accept();
     }
 
@@ -5406,7 +5471,7 @@ struct Runtime {
 
     // Says once per file why a script over the source limit is not (re)loaded, and once
     // more if the version kept for it has to be retired.
-    void report_oversized(const vise::luau::DirectoryWatch::Names& oversized, bool keep_oversized)
+    void report_oversized(const vise::luau::DirectoryWatch::Names& oversized)
     {
         std::erase_if(oversized_reported, [&oversized](const auto& entry) {
             return !oversized.contains(entry.first);
@@ -5414,7 +5479,7 @@ struct Runtime {
         for (const auto& name : oversized) {
             const auto running = watched.find(name);
             const bool has_version = running != watched.end() && running->second.active;
-            const bool kept = has_version && keep_oversized;
+            const bool kept = has_version;
             const auto reported = oversized_reported.find(name);
             const bool first_report = reported == oversized_reported.end();
             if (!first_report && !(reported->second && !kept))
@@ -5432,7 +5497,7 @@ struct Runtime {
                     "-byte source limit";
             if (kept)
                 line += "; its last working version keeps running";
-            else if (has_version)
+            else if (!first_report && reported->second)
                 line += " and the folder is at its max_scripts limit";
             line += " (raise max_source_bytes in vise.ini or move code into require() modules)";
             host.log(VISE_LOG_WARN, line);
@@ -6162,8 +6227,8 @@ int Script::require_module(lua_State* vm)
     std::string source;
     std::string file_key;
     std::string chunk_name;
+    const bool package_module = name_view.starts_with("@/");
     try {
-        const bool package_module = name_view.starts_with("@/");
         const char* error = nullptr;
         if (package_module) {
             if (!self.package_)
@@ -6189,12 +6254,23 @@ int Script::require_module(lua_State* vm)
                                 self.runtime_->limits.max_source_bytes, source, &file_key);
             chunk_name = "@lib/" + module_key + ".luau";
         }
-        if (name_len <= vise::luau::max_module_name_bytes &&
-            self.dependencies.size() < max_watched_modules_per_script) {
-            ModuleVersion version;
-            if (!error)
-                version = std::hash<std::string>{}(source);
-            self.dependencies.try_emplace(module_key, version);
+        // Package-local names are validated without the two-byte `@/` prefix,
+        // and they get their own budget so local imports cannot crowd out the
+        // shared modules the package poll watches.
+        const std::size_t local_name_len = package_module ? name_len - 2u : name_len;
+        if (local_name_len <= vise::luau::max_module_name_bytes) {
+            const auto same_kind = std::count_if(
+                self.dependencies.begin(), self.dependencies.end(),
+                [package_module](const auto& dependency) {
+                    return std::string_view(dependency.first).starts_with("@/") ==
+                           package_module;
+                });
+            if (static_cast<std::size_t>(same_kind) < max_watched_modules_per_script) {
+                ModuleVersion version;
+                if (!error)
+                    version = std::hash<std::string>{}(source);
+                self.dependencies.try_emplace(module_key, version);
+            }
         }
         if (error)
             luaL_errorL(vm, "%s", error);
@@ -8022,10 +8098,23 @@ int Script::gameui_picture_load(lua_State* vm)
                     identity.remove_prefix(slash + 1u);
             }
             const std::size_t dot = identity.rfind('.');
-            if (dot != std::string_view::npos && dot > 0u)
+            std::string extension;
+            if (dot != std::string_view::npos && dot > 0u) {
+                extension.assign(identity.substr(dot + 1u));
+                for (char& c : extension) {
+                    if (c >= 'A' && c <= 'Z')
+                        c = static_cast<char>(c - 'A' + 'a');
+                }
                 identity = identity.substr(0u, dot);
+            }
             prefixed_name = package->id + "/";
             prefixed_name.append(identity);
+            // PNG keeps the documented extension-less default; other supported
+            // formats carry their extension so icon.png and icon.jpg can coexist.
+            if (!extension.empty() && extension != "png") {
+                prefixed_name.push_back('.');
+                prefixed_name.append(extension);
+            }
             if (prefixed_name.size() > max_picture_name_bytes) {
                 // Keep a bounded, deterministic key for deep package paths: the
                 // dictionary refuses names over 255 bytes. An explicit name still
@@ -9625,16 +9714,14 @@ VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
             return VISE_ERR_INVALID_ARG;
 #endif
         std::error_code error;
-        if (!std::filesystem::is_directory(std::filesystem::symlink_status(path, error)) || error)
+        const auto scripts_status = std::filesystem::symlink_status(path, error);
+        const bool scripts_missing =
+            error == std::errc::no_such_file_or_directory ||
+            (!error && scripts_status.type() == std::filesystem::file_type::not_found);
+        const bool scripts_directory =
+            !error && std::filesystem::is_directory(scripts_status);
+        if (!scripts_directory && !scripts_missing)
             return VISE_ERR_INVALID_ARG;
-        const vise::luau::LuauLimits limits =
-            vise::luau::load_luau_limits_for_scripts_dir(path);
-        // Build every piece in local state first: a failure here must leave the
-        // runtime unregistered so the host can retry the whole call.
-        vise::luau::DirectoryWatch directory_watch(path, limits.max_scripts,
-                                                   limits.max_source_bytes);
-        std::optional<vise::luau::PackageWatch> packages;
-        std::set<std::u8string> shadowed_flat;
 
         // Packages live beside the scripts root; the same rule in core and here
         // covers a custom `scripts_dir`: `<scripts_dir>/../packages/`.
@@ -9644,9 +9731,30 @@ VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
         const std::filesystem::path packages_dir =
             vise::mod_package::packages_root_for_scripts({}, scripts_text);
         std::error_code packages_ec;
-        if (std::filesystem::is_directory(
-                std::filesystem::symlink_status(packages_dir, packages_ec)) &&
-            !packages_ec) {
+        const auto packages_status =
+            std::filesystem::symlink_status(packages_dir, packages_ec);
+        const bool packages_missing =
+            packages_ec == std::errc::no_such_file_or_directory ||
+            (!packages_ec && packages_status.type() == std::filesystem::file_type::not_found);
+        const bool packages_present =
+            !packages_missing && !packages_ec &&
+            std::filesystem::is_directory(packages_status) &&
+            !vise::mod_package::is_link_or_reparse_point(packages_dir);
+        // A package-only install may have no flat scripts folder at all; an
+        // existing flat path that is not a directory is still rejected.
+        if (scripts_missing && !packages_present)
+            return VISE_ERR_INVALID_ARG;
+
+        const vise::luau::LuauLimits limits =
+            vise::luau::load_luau_limits_for_scripts_dir(path);
+        // Build every piece in local state first: a failure here must leave the
+        // runtime unregistered so the host can retry the whole call.
+        vise::luau::DirectoryWatch directory_watch(path, limits.max_scripts,
+                                                   limits.max_source_bytes);
+        std::optional<vise::luau::PackageWatch> packages;
+        std::set<std::u8string> shadowed_flat;
+
+        if (packages_present) {
             Runtime* raw = runtime.get();
             packages.emplace(packages_dir, limits.max_source_bytes,
                              [raw](std::string_view line) { raw->host.log(VISE_LOG_WARN, line); });

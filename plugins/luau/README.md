@@ -155,7 +155,8 @@ Inside a package entry:
   `vise.gameui.picture_load`, `vise.ui.draw_image`, `vise.ui.load_font` and
   `vise.audio.play*`. The plugin passes the resolved absolute path; for a
   `@/assets/...` path it builds a default `picture_load` name from the package
-  id plus the path below `assets/` (`@/assets/ui/icon.png` -> `<id>/ui/icon`,
+  id plus the path below `assets/` (`@/assets/ui/icon.png` -> `<id>/ui/icon`;
+  non-PNG formats keep their lower-case extension so `icon.jpg` -> `<id>/icon.jpg`,
   other package paths use the file stem), shortens a generated name over the
   dictionary's 255-byte limit to `<id>/<16-hex FNV-1a hash>`, and passes an
   explicit name through unchanged so `joaat(name)` matches the dictionary key.
